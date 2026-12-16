@@ -284,6 +284,34 @@ struct RenderTests {
         return Double(clear) / Double(image.width * image.height)
     }
 
+    /// README art: a 512 px transparent hero and a strip of moods, both from the offscreen renderer.
+    private static func readmeArt() {
+        guard let (hero, heroData) = png(PandaRig.snapshot(.idle, points: 256, scale: 2, overflow: DiveOrb.overflow)) else {
+            check(false, "panda-hero"); return
+        }
+        let corner = clearShare(hero.cropping(to: CGRect(x: 0, y: 0, width: 4, height: 4))!)
+        check(hero.width >= 512 && corner == 1, "panda-hero is 512 px with clear corners")
+        let moods: [PandaMood] = [.idle, .listening, .thinking, .runningTool, .done, .error]
+        let tile: CGFloat = 160
+        let px = Int(tile * 2)
+        guard let ctx = CGContext(data: nil, width: px * moods.count, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { check(false, "panda-moods"); return }
+        for (i, mood) in moods.enumerated() {
+            guard let frame = png(PandaRig.snapshot(mood, points: tile, scale: 2, overflow: DiveOrb.overflow))?.0 else { continue }
+            ctx.draw(frame, in: CGRect(x: px * i, y: 0, width: px, height: px))
+        }
+        guard let stripImage = ctx.makeImage(),
+              let stripData = NSBitmapImageRep(cgImage: stripImage).representation(using: .png, properties: [:])
+        else { check(false, "panda-moods"); return }
+        check(hasContent(stripImage) && clearShare(stripImage) > 0.3, "panda-moods strip is transparent")
+        rendered += 2
+        if let directory {
+            try? heroData.write(to: directory.appendingPathComponent("panda-hero.png"))
+            try? stripData.write(to: directory.appendingPathComponent("panda-moods.png"))
+        }
+    }
+
     // The 3D panda: a deterministic posed frame per state, rendered offscreen.
     private static func pandaTests() {
         let points = 40 * DiveOrb.overflow
@@ -302,6 +330,7 @@ struct RenderTests {
             rendered += 1
         }
         check(Set(frames.values).count == PandaMood.allCases.count, "Every panda state looks different")
+        readmeArt()
         // The GPU may round a handful of samples differently; allow off-by-one.
         let pixels = { () -> [UInt8] in
             let image = png(PandaRig.snapshot(.thinking, points: points, overflow: DiveOrb.overflow))?.0
@@ -374,6 +403,11 @@ struct RenderTests {
             try await snapshot(ToolCallStack(events: [running, failed, cancelled]), "statuses", scheme)
             try await snapshot(ToolCallStack(events: samples + [confirm]), "stack", scheme)
             try await skyTests(scheme)
+            // Glass-only view: cacheDisplay renders it blank, so only the live README render captures it.
+            if ProcessInfo.processInfo.environment["PANDADIVE_LIVE_RENDER"] == "1" {
+                try await snapshot(ActivityPill(activity: .waitingToLoad(seconds: 12), shortcut: "⌃⌥Space"),
+                               "activity-waiting", scheme, width: nil)
+            }
             try await pickerTests(scheme)
         }
         print("\(passed) passed, \(failed) failed (\(rendered) PNGs)")

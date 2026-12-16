@@ -1,10 +1,20 @@
-# PandaDive
+<p align="center"><img src="docs/panda-hero.png" alt="PandaDive panda" width="256"></p>
 
-<img src="docs/panda.png" alt="PandaDive panda" width="96">
+<h1 align="center">PandaDive</h1>
+
+<p align="center">Describe a task, press Return, and the panda gets it done.</p>
 
 PandaDive is a Mac assistant with a cute 3D panda. Describe a task and press **Return**. PandaDive can answer directly, use Apple apps through built-in tools (Calendar, Reminders, Contacts, Notes, Mail, Music, Shortcuts, files, the clipboard and more), or operate the Mac itself with the mouse and keyboard, one screenshot-guided step at a time.
 
-![PandaDive approval card for a Calendar event](docs/screenshot.png)
+## Features
+
+<table>
+<tr><td width="50%" valign="top"><img src="docs/composer.png" alt="The floating composer: type a task and press Return."><br><sub>The floating composer: type a task and press Return.</sub></td><td width="50%" valign="top"><img src="docs/provider-picker.png" alt="Provider picker: Bambooed is marked Best, and every option says what it offers."><br><sub>Provider picker: Bambooed is marked Best, and every option says what it offers.</sub></td></tr>
+<tr><td width="50%" valign="top"><img src="docs/settings.png" alt="Settings: choose a provider, sign in, and decide when PandaDive should ask first."><br><sub>Settings: choose a provider, sign in, and decide when PandaDive should ask first.</sub></td><td width="50%" valign="top"><img src="docs/tool-chips.png" alt="Tool chips with app icons stream in while the answer is written."><br><sub>Tool chips with app icons stream in while the answer is written.</sub></td></tr>
+<tr><td width="50%" valign="top"><img src="docs/approval-calendar.png" alt="Approval card with a calendar timeline before an event is added."><br><sub>Approval card with a calendar timeline before an event is added.</sub></td><td width="50%" valign="top"><img src="docs/markdown.png" alt="Rich markdown answers: headings, checklists, tables and code blocks with Copy."><br><sub>Rich markdown answers: headings, checklists, tables and code blocks with Copy.</sub></td></tr>
+<tr><td width="50%" valign="top"><img src="docs/activity.png" alt="Activity overlay while PandaDive operates the Mac, with a waiting state and the stop shortcut."><br><sub>Activity overlay while PandaDive operates the Mac, with a waiting state and the stop shortcut.</sub></td><td width="50%" valign="top"><img src="docs/harness-picker.png" alt="CLI harness mode: use Claude Code, Codex, Gemini, OpenCode, Kimi, Antigravity or DSH."><br><sub>CLI harness mode: use Claude Code, Codex, Gemini, OpenCode, Kimi, Antigravity or DSH.</sub></td></tr>
+<tr><td width="50%" valign="top"><img src="docs/local-model.png" alt="Local model: one-click install of a private, offline model."><br><sub>Local model: one-click install of a private, offline model.</sub></td><td width="50%" valign="top"><img src="docs/panda-moods.png" alt="Panda moods: idle, listening, thinking, running a tool, done and error."><br><sub>Panda moods: idle, listening, thinking, running a tool, done and error.</sub></td></tr>
+</table>
 
 Press **Ctrl + Option + Space** to show or hide the panel, or to stop a running task immediately. Stopping leaves completed actions in place.
 
