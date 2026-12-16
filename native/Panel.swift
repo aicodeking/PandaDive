@@ -24,7 +24,13 @@ final class Session: ObservableObject {
         didSet { if response.isEmpty != oldValue.isEmpty { layoutChanged() } }
     }
     @Published var error = false
+    /// Nil in checks and snapshots, which never touch the network.
+    var updater: Updater?
     @Published var shortcut = "⌃⌥Space"
+    /// The registered launch hotkey; `shortcut` is its label (or "Menu bar" when none registered).
+    @Published var launchShortcut = LaunchShortcut.default
+    /// Registers, persists and publishes a new launch shortcut. Returns a user-facing error or nil.
+    var changeShortcut: (LaunchShortcut) -> String? = { _ in "The shortcut can't be changed right now." }
     @Published var focus = 0
     @Published var settings: VisionSettings {
         didSet {
@@ -754,6 +760,25 @@ private struct SettingField: ViewModifier {
     }
 }
 
+private struct UpdateSettings: View {
+    @ObservedObject var updater: Updater
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Toggle("Install updates automatically", isOn: $updater.autoInstall)
+                    .toggleStyle(.switch).controlSize(.small).foregroundStyle(DiveColor.ink)
+                    .disabled(!updater.enabled)
+                Spacer(minLength: 0)
+                Button(updater.checking ? "Checking…" : "Check now") { updater.checkNow() }
+                    .controlSize(.small).disabled(!updater.enabled || updater.checking)
+            }
+            Text(verbatim: updater.status).font(.system(size: 12)).foregroundStyle(DiveColor.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 private struct ProviderSettings: View {
     @ObservedObject var state: Session
     @Namespace private var selection
@@ -798,6 +823,12 @@ private struct ProviderSettings: View {
                         bambooedControls
                     }
                 }
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Launch shortcut").foregroundStyle(DiveColor.ink)
+                    Spacer(minLength: 0)
+                    ShortcutRecorderField(shortcut: state.launchShortcut, onChange: state.changeShortcut)
+                }
+                if let updater = state.updater { UpdateSettings(updater: updater) }
             }
             .font(.system(size: 13, weight: .medium)).buttonStyle(DiveButton())
             .padding(.horizontal, 20).padding(.vertical, 16)

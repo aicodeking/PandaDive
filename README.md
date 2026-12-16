@@ -16,11 +16,15 @@ PandaDive is a Mac assistant with a cute 3D panda. Describe a task and press **R
 <tr><td width="50%" valign="top"><img src="docs/local-model.png" alt="Local model: one-click install of a private, offline model."><br><sub>Local model: one-click install of a private, offline model.</sub></td><td width="50%" valign="top"><img src="docs/panda-moods.png" alt="Panda moods: idle, listening, thinking, running a tool, done and error."><br><sub>Panda moods: idle, listening, thinking, running a tool, done and error.</sub></td></tr>
 </table>
 
-Press **Ctrl + Option + Space** to show or hide the panel, or to stop a running task immediately. Stopping leaves completed actions in place.
+Press **Ctrl + Option + Space** to show or hide the panel, or to stop a running task immediately. Stopping leaves completed actions in place. To use another key combination, open **Settings › Launch shortcut**, click the shortcut and press the new keys. **Reset** restores Ctrl + Option + Space.
 
 ## Download
 
-Get the latest `PandaDive.zip` from [Releases](https://github.com/aicodeking/PandaDive/releases). Builds are signed with a Developer ID but not notarized, so on first launch right-click **PandaDive.app** and choose **Open**.
+Get the latest `PandaDive.dmg` from [Releases](https://github.com/aicodeking/PandaDive/releases). Open it and drag **PandaDive** onto **Applications**. Builds are signed with a Developer ID but not notarized, so on first launch right-click **PandaDive** in Applications and choose **Open**.
+
+PandaDive updates itself from GitHub Releases. It checks shortly after launch and every 6 hours, verifies that the new build carries the same Developer ID signature, and installs it when no task is running. Only official signed builds update; ad-hoc or self-signed builds don't. Turn off **Install updates automatically** in **Settings** to stop this, or click **Check now**.
+
+Coming from 0.12.x? Those versions have no updater, so install 0.13.0 from the DMG by hand once. Later versions arrive automatically.
 
 Requirements: Apple silicon and macOS 26 or later.
 
@@ -81,7 +85,7 @@ You need Apple silicon, Xcode or the Command Line Tools with the macOS 26 SDK. P
 open dist-next/PandaDive.app
 ```
 
-This writes `PandaDive.app` and `PandaDive.zip`. Signing:
+This writes `PandaDive.app` and `PandaDive.dmg`. Signing:
 
 - By default `make-app.sh` uses the first **Developer ID Application** identity in your keychain. A stable Developer ID keeps the privacy permissions across rebuilds.
 - Set `PANDADIVE_SIGN_IDENTITY` to choose another identity (name or SHA-1), or to `-` for ad-hoc.
@@ -95,6 +99,7 @@ If a keychain prompt blocks `codesign`, the build stops after 120 seconds; click
 ./test-native.sh                                     # Swift test suites
 app=dist-next/PandaDive.app/Contents/MacOS/PandaDive
 "$app" --self-test                                   # end-to-end checks in the built app
+"$app" --update-from dist-next/PandaDive.dmg --install-to /tmp/x/PandaDive.app  # updater verify + install, no relaunch
 .venv-local/bin/python -B -m unittest test_local_vmodel   # local model server (after setup)
 ```
 

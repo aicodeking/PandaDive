@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 out=${1:-"$PWD/dist"}
 app="$out/PandaDive.app"
-if [ -e "$app" ] || [ -e "$out/PandaDive.zip" ]; then
+if [ -e "$app" ] || [ -e "$out/PandaDive.dmg" ]; then
     echo 'Choose a fresh output folder, e.g. ./make-app.sh dist-next' >&2
     exit 1
 fi
@@ -27,7 +27,7 @@ swiftc -target arm64-apple-macosx26.0 -O -warnings-as-errors -parse-as-library \
     native/PandaDive.swift native/Panel.swift native/DiveOrb.swift native/PandaAvatar.swift native/ActivityOverlay.swift native/Voice.swift native/VisionTypes.swift \
     native/VisionClient.swift native/HarnessClient.swift native/StepTrace.swift native/ScreenDriver.swift native/ScreenInput.swift native/VisionLoop.swift \
     native/ToolTypes.swift native/SystemTools.swift native/ConversationStore.swift native/AppleTools.swift native/MCPServer.swift native/HarnessAssistant.swift \
-    native/MarkdownView.swift native/ToolCards.swift native/HarnessPicker.swift native/AssistantSession.swift native/LocalModelManager.swift \
+    native/MarkdownView.swift native/ToolCards.swift native/HarnessPicker.swift native/AssistantSession.swift native/LocalModelManager.swift native/Updater.swift native/ShortcutRecorder.swift \
     -o "$c/MacOS/PandaDive"
 otool -L "$c/MacOS/PandaDive" > "$stage/libraries"
 if grep -qi FoundationModels "$stage/libraries"; then
@@ -63,5 +63,7 @@ sign --force --sign "$identity" "$stage/PandaDive.app"
 sign --verify --deep --strict --verbose=2 "$stage/PandaDive.app"
 mkdir -p "$out"
 ditto --noextattr --norsrc "$stage/PandaDive.app" "$app"
-ditto -c -k --keepParent --norsrc "$app" "$out/PandaDive.zip"
 echo "Built $app"
+./make-dmg.sh "$app" "$out/PandaDive.dmg"
+# Ad-hoc signatures on a DMG add nothing; only sign with a real identity.
+[ "$identity" = - ] || sign --force --sign "$identity" "$out/PandaDive.dmg"

@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.12.14</string>
+	<string>0.13.0</string>
 	<key>CFBundleVersion</key>
-	<string>30</string>
+	<string>31</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
@@ -36,5 +36,7 @@
 	<string>List your reminders and create or complete reminders after you approve them.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Convert your voice to editable text on this Mac.</string>
+	<key>PandaDiveUpdateRepo</key>
+	<string>aicodeking/PandaDive</string>
 </dict>
 </plist>

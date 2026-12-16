@@ -13,12 +13,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingPanel!
     private var item: NSStatusItem!
     private var handler: EventHandlerRef?
-    private var binding: EventHotKeyRef?
+    private let hotKeys = HotKeyRegistrar()
     private var escape: Any?
     private var screenEscape: Any?
     private var session: Session!
     private let checkSuite = "app.pandadive.check.\(UUID().uuidString)"
-    private let keyID = EventHotKeyID(signature: 0x50444B59, id: 1)
+    private let keyID = EventHotKeyID(signature: HotKeyRegistrar.signature, id: HotKeyRegistrar.id)
     private var checking = false
     private var snapshot: String?
     private let overlay = ActivityOverlay()
@@ -37,6 +37,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.dropFirst().first == "--check-assistant" {
             NSApp.setActivationPolicy(.accessory)
             Task { await checkAssistantLive(useCodex: args.contains("--codex")) }
+            return
+        }
+        // `--update-from <dmg> --install-to <app>`: the real verify + install path for a local DMG, no relaunch.
+        if args.count == 5, args[1] == "--update-from", args[3] == "--install-to" {
+            NSApp.setActivationPolicy(.accessory)
+            Task { exit(await Self.updateFromDMG(URL(fileURLWithPath: args[2]), installTo: URL(fileURLWithPath: args[4]))) }
             return
         }
         if args.dropFirst().first == "--check-local-install" {
@@ -142,8 +148,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopItem.target = self
             let settingsItem = actions.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
             settingsItem.target = self
+            // Only the real app checks for updates; --self-test, checks and snapshots never reach this branch.
+            let updater = Updater(repo: Bundle.main.object(forInfoDictionaryKey: "PandaDiveUpdateRepo") as? String,
+                                  environment: .live())
+            // A user-requested install may close an open panel; automatic ones wait until it is hidden.
+            updater.isIdle = { [weak self] userAsked in
+                guard let session = self?.session else { return false }
+                return !session.busy && (userAsked || !session.presented)
+            }
+            session.updater = updater
+            updater.start()
             session.activityChanged = { [weak self] in
                 guard let self else { return }
+                updater.installIfIdle()
                 let busy = session.busy
                 settingsItem.isHidden = busy
                 toggleItem.isHidden = busy
@@ -295,17 +312,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var id = EventHotKeyID()
             let result = GetEventParameter(event, EventParamName(kEventParamDirectObject),
                 EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-            guard result == noErr, id.signature == 0x50444B59, id.id == 1 else { return OSStatus(eventNotHandledErr) }
+            guard result == noErr, id.signature == HotKeyRegistrar.signature, id.id == HotKeyRegistrar.id else { return OSStatus(eventNotHandledErr) }
             MainActor.assumeIsolated {
                 Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue().toggle()
             }
             return noErr
         }, 1, &kind, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard register else { return }
+        session.changeShortcut = { [weak self] in self?.changeShortcut($0) }
+        // The saved choice first, then the default and ⌃⌥⇧Space. Checks use their own defaults suite, so they see the default.
+        let saved = LaunchShortcut.load(session.defaults)
         if status == noErr {
-            for (modifiers, label) in [(controlKey | optionKey, "⌃⌥Space"), (controlKey | optionKey | shiftKey, "⌃⌥⇧Space")] {
-                if RegisterEventHotKey(UInt32(kVK_Space), UInt32(modifiers), keyID,
-                                       GetApplicationEventTarget(), 0, &binding) == noErr {
+            for candidate in [saved, .default, .fallback] {
+                if case .success(let label) = hotKeys.apply(candidate) {
+                    session.launchShortcut = candidate
                     session.shortcut = label
                     return
                 }
@@ -314,13 +334,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         session.shortcut = "Menu bar"
         session.detail = "Shortcut unavailable. Use the panda icon."
     }
+    /// The old binding stays registered until the new one succeeds, so a failure leaves everything as it was.
+    private func changeShortcut(_ shortcut: LaunchShortcut) -> String? {
+        switch hotKeys.apply(shortcut) {
+        case .failure(let error):
+            return error.localizedDescription
+        case .success(let label):
+            shortcut.save(session.defaults)
+            session.launchShortcut = shortcut
+            session.shortcut = label
+            if session.detail == "Shortcut unavailable. Use the panda icon." { session.detail = "" }
+            session.activityChanged()
+            return nil
+        }
+    }
     func applicationWillTerminate(_ notification: Notification) {
         guard session != nil else { return }
         session.localModel.stop()
         presentationEpoch += 1
         session.reset()
         overlay.update(nil, shortcut: session.shortcut, anchor: orbCenter)
-        if let binding { UnregisterEventHotKey(binding) }
         if let handler { RemoveEventHandler(handler) }
         if let escape { NSEvent.removeMonitor(escape) }
     }
@@ -578,7 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if args.contains("--self-test") {
-            guard binding != nil, !panel.isVisible, pressShortcut(), panel.isVisible,
+            guard hotKeys.current != nil, !panel.isVisible, pressShortcut(), panel.isVisible,
                   panel.level == .floating, panel.collectionBehavior.contains(.canJoinAllSpaces),
                   panel.collectionBehavior.contains(.fullScreenAuxiliary) else { exit(2) }
             checkPresentation()
@@ -586,6 +619,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard pressShortcut(), !panel.isVisible, session.input.isEmpty, !session.running,
                   !session.listening, !session.expanded else { exit(3) }
             print("PASS \(session.shortcut) registered. In-process key events showed and dismissed the floating panel. Session cleanup passed.")
+            // Live change: an invalid choice is refused, a valid one re-registers and persists, reset restores the default.
+            let invalid = LaunchShortcut(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: 0)
+            let f19 = LaunchShortcut(keyCode: UInt32(kVK_F19), carbonModifiers: 0)
+            guard session.changeShortcut(invalid) != nil, session.shortcut == "⌃⌥Space",
+                  session.changeShortcut(f19) == nil, session.shortcut == "F19",
+                  LaunchShortcut.load(session.defaults) == f19, pressShortcut(), panel.isVisible, pressShortcut(),
+                  session.changeShortcut(.default) == nil, session.shortcut == "⌃⌥Space",
+                  session.defaults.data(forKey: LaunchShortcut.defaultsKey) == nil else { exit(53) }
+            print("PASS launch shortcut changes live, persists and resets")
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) { exit(42) }
             Task {
                 await checkAssistant()
@@ -714,6 +756,43 @@ enum PandaDive {
 }
 
 private extension AppDelegate {
+    /// Runs Updater.check() against a local DMG. Only the release lookup and download are replaced;
+    /// staging, the signature check against this binary's designated requirement and the bundle checks are the live ones.
+    static func updateFromDMG(_ dmg: URL, installTo app: URL) async -> Int32 {
+        var env = UpdaterEnvironment.live()
+        env.installedApp = app
+        let fakeURL = "https://github.com/local/releases/download/local/\(Updater.assetName)"
+        env.fetch = { _ in
+            // The tag comes from the DMG's own bundle; Updater still requires it to be newer than this build.
+            let probe = FileManager.default.temporaryDirectory.appendingPathComponent("pandadive-probe-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: probe) }
+            let staged = try await UpdaterEnvironment.stageFromDMG(dmg, into: probe)
+            let info = NSDictionary(contentsOf: staged.appendingPathComponent("Contents/Info.plist"))
+            let version = info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+            let release: [String: Any] = ["tag_name": "v\(version)",
+                                          "assets": [["name": Updater.assetName, "browser_download_url": fakeURL]]]
+            return try JSONSerialization.data(withJSONObject: release)
+        }
+        env.download = { _ in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pandadive-update-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            let copy = dir.appendingPathComponent(Updater.assetName)
+            try FileManager.default.copyItem(at: dmg, to: copy)
+            return copy
+        }
+        var installed = false
+        env.install = { staged, target in
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: staged)
+            try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+            installed = true
+        }
+        let updater = Updater(repo: "local/PandaDive", defaults: UserDefaults(suiteName: "app.pandadive.update-cli")!, environment: env)
+        guard updater.enabled else { print("FAIL \(updater.status)"); return 1 }
+        await updater.check()
+        print(installed ? "PASS installed into \(app.path)" : "FAIL \(updater.status)")
+        return installed ? 0 : 1
+    }
+
     /// Installs the bundled local model into a temp dir (reusing the cached snapshot), starts it on MPS, stops it.
     static func checkLocalInstall() async -> Int32 {
         guard LocalModelManager.hasCachedSnapshot() else {
