@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>PandaDive</string>
+	<key>CFBundleExecutable</key>
+	<string>PandaDive</string>
+	<key>CFBundleIconFile</key>
+	<string>PandaDive</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.pandadive.assistant</string>
+	<key>CFBundleName</key>
+	<string>PandaDive</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.12.12</string>
+	<key>CFBundleVersion</key>
+	<string>28</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Search Notes and Mail, prepare drafts, create notes and control Music for your requests.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Read calendar events for your requests and add events after you approve them.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Look up names, email addresses and phone numbers to answer your requests.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Dictate a request when you turn on the microphone. Review the words before sending.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>List your reminders and create or complete reminders after you approve them.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Convert your voice to editable text on this Mac.</string>
+</dict>
+</plist>

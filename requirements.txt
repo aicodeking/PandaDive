@@ -1,0 +1,9 @@
+# Local GUI-Owl model server (setup-local-model.sh installs these into .venv-local).
+torch>=2.8
+torchvision>=0.23
+transformers==4.57.3
+huggingface-hub==0.36.0
+safetensors
+pillow
+accelerate
+numpy

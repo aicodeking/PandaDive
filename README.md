@@ -1,0 +1,95 @@
+# PandaDive
+
+<img src="docs/panda.png" alt="PandaDive panda" width="96">
+
+PandaDive is a Mac assistant with a cute 3D panda. Describe a task and press **Return**. PandaDive can answer directly, use Apple apps through built-in tools (Calendar, Reminders, Contacts, Notes, Mail, Music, Shortcuts, files, the clipboard and more), or operate the Mac itself with the mouse and keyboard, one screenshot-guided step at a time.
+
+![PandaDive approval card for a Calendar event](docs/screenshot.png)
+
+Press **Ctrl + Option + Space** to show or hide the panel, or to stop a running task immediately. Stopping leaves completed actions in place.
+
+## Download
+
+Get the latest `PandaDive.zip` from [Releases](https://github.com/aicodeking/PandaDive/releases). Builds are signed with a Developer ID but not notarized, so on first launch right-click **PandaDive.app** and choose **Open**.
+
+Requirements: Apple silicon and macOS 26 or later.
+
+## Providers
+
+Pick a provider in **Settings** or in the picker beside the request field. New installs start on Bambooed; a saved choice is kept.
+
+### Bambooed (Recommended, marked "Best")
+
+[Bambooed](https://bambooed.ai) is a paid hosted service and the recommended way to run PandaDive:
+
+- Fastest and smartest computer-use model for PandaDive.
+- Web search, memory, drag and system tools.
+- No setup, no download, no GPU needed on your Mac.
+- Long tasks: up to 75 steps per task.
+
+Click **Sign in** to connect your Bambooed account. PandaDive stores the key in `~/Library/Application Support/PandaDive/secrets.json`, readable only by your user (mode 0600). Bambooed receives screenshots and task instructions for inference. See [bambooed.ai](https://bambooed.ai) for plans and pricing.
+
+The Bambooed server is not part of this repository. This repo contains only the app's client for it.
+
+### Local model
+
+Private and offline. Free, about a 4 GB download, slower than Bambooed.
+
+The local model is [GUI-Owl 1.5 2B](https://huggingface.co/mPLUG/GUI-Owl-1.5-2B-Instruct) plus a small LoRA adapter trained for PandaDive (`owl_lora.safetensors`). In the app, pick **Local model** and click **Install**. Setup goes into `~/Library/Application Support/PandaDive/LocalModel`, never uses sudo, and needs about 5 GB free plus `uv` or Python 3. PandaDive starts the server whenever Local is selected and stops it on quit.
+
+From a checkout you can also run it yourself:
+
+```sh
+./setup-local-model.sh --start          # create .venv-local, download weights, start on 127.0.0.1:8788
+./setup-local-model.sh --skip-download --start   # restart from the Hugging Face cache
+curl -fsS http://127.0.0.1:8788/healthz
+```
+
+`local_vmodel.py` runs on MPS (Apple silicon), CUDA or CPU. It can also forward to another local OpenAI-compatible vision server: `--openai-upstream http://127.0.0.1:8000/v1 --openai-model MODEL`. `--mock` returns a fixed reply and only needs Pillow. Python dependencies are listed in `requirements.txt`.
+
+### CLI harness
+
+Use a coding CLI you already have and are signed in to: Claude Code (`claude`), Codex (`codex`), Gemini CLI (`gemini`), OpenCode (`opencode`), Kimi Code (`kimi`), Antigravity (`agy`) or DSH for DeepSeek (`dsh`). Choose the CLI and model with the picker beside the request field.
+
+PandaDive gives the CLI its tools through a built-in MCP server (the app binary relays over a local socket). PandaDive sends the request, up to six previous turns and relevant tool results to that CLI, and its provider may process this data remotely. Changes such as creating an event, preparing a Mail draft, replacing the clipboard or running a shortcut show an approval card first; the Mail tool never sends for you. When no direct tool fits, the CLI can ask for **computer use**, which runs the screenshot-guided loop after you approve it.
+
+## Permissions
+
+In **System Settings → Privacy & Security**, grant PandaDive:
+
+- **Screen Recording**, to see the screen.
+- **Accessibility**, to control the keyboard and mouse.
+
+macOS may also ask for access to Calendar, Reminders, Contacts or other data, and for permission to automate apps such as Mail, Music or Notes, the first time a tool needs them. Watch computer-use tasks closely and stop them with the shortcut or **Esc**.
+
+## Build
+
+You need Apple silicon, Xcode or the Command Line Tools with the macOS 26 SDK. Pass a fresh output directory:
+
+```sh
+./make-app.sh dist-next
+open dist-next/PandaDive.app
+```
+
+This writes `PandaDive.app` and `PandaDive.zip`. Signing:
+
+- By default `make-app.sh` uses the first **Developer ID Application** identity in your keychain. A stable Developer ID keeps the privacy permissions across rebuilds.
+- Set `PANDADIVE_SIGN_IDENTITY` to choose another identity (name or SHA-1), or to `-` for ad-hoc.
+- With no Developer ID, it signs ad-hoc and warns. Ad-hoc builds need the permissions granted again after each rebuild.
+
+If a keychain prompt blocks `codesign`, the build stops after 120 seconds; click **Always Allow** and rebuild.
+
+## Tests
+
+```sh
+./test-native.sh                                     # Swift test suites
+app=dist-next/PandaDive.app/Contents/MacOS/PandaDive
+"$app" --self-test                                   # end-to-end checks in the built app
+.venv-local/bin/python -B -m unittest test_local_vmodel   # local model server (after setup)
+```
+
+## License
+
+PandaDive is released under the **MIT License with Attribution Requirement**; see [LICENSE](LICENSE). It is the MIT License plus one condition: any use, copy, fork or derivative, including binaries, apps and hosted services, must give visible credit to **"PandaDive by AICodeKing"** with a link to <https://github.com/aicodeking/PandaDive>, in its documentation and in its about or credits screen. Because of this condition it is not an OSI-approved license.
+
+Harness logos in `native/Logos` come from Simple Icons under CC0 (see `native/Logos/LICENSE.md`). GUI-Owl weights are downloaded from Hugging Face under their own license.
