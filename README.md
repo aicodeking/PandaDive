@@ -27,7 +27,7 @@ Pick a provider in **Settings** or in the picker beside the request field. New i
 - No setup, no download, no GPU needed on your Mac.
 - Long tasks: up to 75 steps per task.
 
-Click **Sign in** to connect your Bambooed account. PandaDive stores the key in `~/Library/Application Support/PandaDive/secrets.json`, readable only by your user (mode 0600). Bambooed receives screenshots and task instructions for inference. See [bambooed.ai](https://bambooed.ai) for plans and pricing.
+Click **Sign in** to connect your Bambooed account. PandaDive stores the key in `~/Library/Application Support/PandaDive/secrets.json`, readable only by your user (mode 0600). Bambooed receives screenshots and task instructions for inference. Plans include 1,800 (Plus), 6,000 (Pro) or 18,000 (Studio) steps per month; see [bambooed.ai](https://bambooed.ai) for pricing.
 
 The Bambooed server is not part of this repository. This repo contains only the app's client for it.
 

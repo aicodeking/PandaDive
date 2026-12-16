@@ -950,7 +950,7 @@ private struct ProviderSettings: View {
                 Button("Save") { state.saveKey(state.apiKey) }.disabled(state.apiKey.isEmpty)
             }.disabled(state.connecting)
         }
-        Text("Included limits: Plus 600/mo · Pro 2,000/mo · Studio 6,000/mo · API $0.015/step")
+        Text("Included limits: Plus 1,800/mo · Pro 6,000/mo · Studio 18,000/mo · API $0.015/step")
             .font(.system(size: 12.5)).foregroundStyle(DiveColor.secondary)
     }
 }
