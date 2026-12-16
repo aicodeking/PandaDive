@@ -118,6 +118,8 @@ private struct ClickRings: View {
 struct ActivityPill: View {
     let activity: DiveActivity
     let shortcut: String
+    /// Wide enough for "Waiting for it to load · 120s"; longer tool labels truncate in the middle.
+    var maxWidth: CGFloat = 380
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var started = false
@@ -128,7 +130,7 @@ struct ActivityPill: View {
         HStack(spacing: 6) {
             DiveOrb(diameter: 26, mood: activity.pandaMood)
             symbol.frame(width: 18).foregroundStyle(DiveColor.ink)
-            Text(activity.verb).font(.system(size: 15, weight: .medium)).minimumScaleFactor(0.85)
+            Text(activity.verb).font(.system(size: 15, weight: .medium)).minimumScaleFactor(0.85).truncationMode(.middle)
             Rectangle().fill(DiveColor.ink.opacity(contrast == .increased ? 0.8 : 0.35))
                 .frame(width: 1, height: 20).padding(.horizontal, 2)
             HStack(spacing: 6) {
@@ -143,7 +145,7 @@ struct ActivityPill: View {
         .padding(.leading, 6)
         .padding(.trailing, 14)
         .frame(height: 40)
-        .frame(maxWidth: 316)
+        .frame(maxWidth: maxWidth)
         .fixedSize()
         .modifier(DiveGlass(shape: Capsule(), tint: DiveColor.glassTint))
         .overlay(alignment: .top) { glint }

@@ -403,6 +403,17 @@ struct RenderTests {
             try await snapshot(ToolCallStack(events: [running, failed, cancelled]), "statuses", scheme)
             try await snapshot(ToolCallStack(events: samples + [confirm]), "stack", scheme)
             try await skyTests(scheme)
+            for seconds in [12, 120] {
+                let pill = { (cap: CGFloat) in
+                    NSHostingView(rootView: ActivityPill(activity: .waitingToLoad(seconds: seconds), shortcut: "⌃⌥Space",
+                                                         maxWidth: cap).environment(\.colorScheme, scheme)).fittingSize.width
+                }
+                let capped = pill(380), natural = pill(10_000)
+                check(capped == natural, "Waiting \(seconds)s label fits untruncated (\(capped) vs \(natural))")
+            }
+            let long = NSHostingView(rootView: ActivityPill(activity: .runningTool(String(repeating: "Long tool ", count: 12)),
+                                                            shortcut: "⌃⌥Space")).fittingSize.width
+            check(long <= 380 + 24, "Long tool labels stay capped (\(long))")
             // Glass-only view: cacheDisplay renders it blank, so only the live README render captures it.
             if ProcessInfo.processInfo.environment["PANDADIVE_LIVE_RENDER"] == "1" {
                 try await snapshot(ActivityPill(activity: .waitingToLoad(seconds: 12), shortcut: "⌃⌥Space"),
