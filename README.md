@@ -20,7 +20,7 @@ Press **Ctrl + Option + Space** to show or hide the panel, or to stop a running 
 
 ## Download
 
-Get the latest `PandaDive.dmg` from [Releases](https://github.com/aicodeking/PandaDive/releases). Open it and drag **PandaDive** onto **Applications**. Builds are signed with a Developer ID but not notarized, so on first launch right-click **PandaDive** in Applications and choose **Open**.
+Get the latest `PandaDive.dmg` from [Releases](https://github.com/aicodeking/PandaDive/releases). Open it and drag **PandaDive** onto **Applications**. Builds from 0.13.1 are signed with a Developer ID and notarized by Apple, so they open normally.
 
 PandaDive updates itself from GitHub Releases. It checks shortly after launch and every 6 hours, verifies that the new build carries the same Developer ID signature, and installs it when no task is running. Only official signed builds update; ad-hoc or self-signed builds don't. Turn off **Install updates automatically** in **Settings** to stop this, or click **Check now**.
 
@@ -90,6 +90,7 @@ This writes `PandaDive.app` and `PandaDive.dmg`. Signing:
 - By default `make-app.sh` uses the first **Developer ID Application** identity in your keychain. A stable Developer ID keeps the privacy permissions across rebuilds.
 - Set `PANDADIVE_SIGN_IDENTITY` to choose another identity (name or SHA-1), or to `-` for ad-hoc.
 - With no Developer ID, it signs ad-hoc and warns. Ad-hoc builds need the permissions granted again after each rebuild.
+- It signs with the hardened runtime and the entitlements in `packaging/PandaDive.entitlements`. With a Developer ID and a `notarytool` keychain profile (`PANDADIVE_NOTARY_PROFILE`, default `pandadive-notary`), it notarizes and staples the app and the DMG; otherwise it skips notarization and says so.
 
 If a keychain prompt blocks `codesign`, the build stops after 120 seconds; click **Always Allow** and rebuild.
 

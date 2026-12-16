@@ -36,7 +36,8 @@ if grep -qi FoundationModels "$stage/libraries"; then
 fi
 xcrun vtool -show-build "$c/MacOS/PandaDive" | grep -Eq 'minos 26\.0$'
 # A stable Developer ID designated requirement keeps TCC grants across updates (ad-hoc pins the cdhash).
-# PANDADIVE_SIGN_IDENTITY overrides; '-' means ad-hoc. No hardened runtime: only notarization needs it.
+# PANDADIVE_SIGN_IDENTITY overrides; '-' means ad-hoc. Hardened runtime + packaging/PandaDive.entitlements;
+# real identities are notarized with the notarytool keychain profile PANDADIVE_NOTARY_PROFILE (default pandadive-notary).
 if [ -n "${PANDADIVE_SIGN_IDENTITY:-}" ]; then
     identity=$PANDADIVE_SIGN_IDENTITY
 else
@@ -58,12 +59,48 @@ sign() {
     fi
     return "$status"
 }
+profile=${PANDADIVE_NOTARY_PROFILE:-pandadive-notary}
+notarize=1
+if [ "$identity" = - ]; then
+    timestamp=--timestamp=none
+    notarize=0
+    echo "Skipping notarization: ad-hoc signature." >&2
+else
+    timestamp=--timestamp
+    if ! xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1; then
+        notarize=0
+        echo "Skipping notarization: notarytool keychain profile '$profile' is missing or unusable (set PANDADIVE_NOTARY_PROFILE)." >&2
+    fi
+fi
+# Submit $1 and wait; anything but Accepted fails the build and prints the notary log.
+notarize() {
+    xcrun notarytool submit "$1" --keychain-profile "$profile" --wait --output-format json > "$stage/notary.json" || true
+    id=$(plutil -extract id raw -o - "$stage/notary.json" 2>/dev/null || true)
+    result=$(plutil -extract status raw -o - "$stage/notary.json" 2>/dev/null || true)
+    echo "Notarization of $(basename "$1") ($id): $result"
+    if [ "$result" != Accepted ]; then
+        cat "$stage/notary.json" >&2
+        [ -z "$id" ] || xcrun notarytool log "$id" --keychain-profile "$profile" >&2 || true
+        exit 1
+    fi
+}
 # The bundle has no nested code (single executable, no helpers or frameworks), so one signature covers it.
-sign --force --sign "$identity" "$stage/PandaDive.app"
+sign --force --options runtime "$timestamp" --entitlements packaging/PandaDive.entitlements --sign "$identity" "$stage/PandaDive.app"
 sign --verify --deep --strict --verbose=2 "$stage/PandaDive.app"
+if [ "$notarize" = 1 ]; then
+    ditto -c -k --keepParent "$stage/PandaDive.app" "$stage/PandaDive.zip"
+    notarize "$stage/PandaDive.zip"
+    xcrun stapler staple "$stage/PandaDive.app"
+fi
 mkdir -p "$out"
 ditto --noextattr --norsrc "$stage/PandaDive.app" "$app"
 echo "Built $app"
 ./make-dmg.sh "$app" "$out/PandaDive.dmg"
 # Ad-hoc signatures on a DMG add nothing; only sign with a real identity.
-[ "$identity" = - ] || sign --force --sign "$identity" "$out/PandaDive.dmg"
+if [ "$identity" != - ]; then
+    sign --force "$timestamp" --sign "$identity" "$out/PandaDive.dmg"
+    if [ "$notarize" = 1 ]; then
+        notarize "$out/PandaDive.dmg"
+        xcrun stapler staple "$out/PandaDive.dmg"
+    fi
+fi
