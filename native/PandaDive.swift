@@ -50,6 +50,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { exit(await Self.checkLocalInstall()) }
             return
         }
+        // `--check-transcribe <wav> [model]`: the real TranscriberClient + bundled helper path.
+        if args.count >= 3, args[1] == "--check-transcribe" {
+            NSApp.setActivationPolicy(.accessory)
+            Task { exit(await Self.checkTranscribe(URL(fileURLWithPath: args[2]), model: args.count > 3 ? args[3] : nil)) }
+            return
+        }
         if args.dropFirst().first == "--bench-capture" {
             NSApp.setActivationPolicy(.accessory)
             Task { exit(await Self.benchCapture()) }
@@ -794,6 +800,20 @@ private extension AppDelegate {
     }
 
     /// Installs the bundled local model into a temp dir (reusing the cached snapshot), starts it on MPS, stops it.
+    static func checkTranscribe(_ wav: URL, model id: String?) async -> Int32 {
+        let model = DictationModel.resolve(id)
+        let start = Date()
+        do {
+            let text = try await TranscriberClient.shared.transcribe(model, wav: wav)
+            print("TRANSCRIPT \(model.id) \(String(format: "%.2f", Date().timeIntervalSince(start)))s: \(text)")
+            TranscriberClient.shared.shutdown()
+            return text.isEmpty ? 1 : 0
+        } catch {
+            print("FAIL transcribe: \(error.localizedDescription)")
+            return 1
+        }
+    }
+
     static func checkLocalInstall() async -> Int32 {
         guard LocalModelManager.hasCachedSnapshot() else {
             print("FAIL no cached \(LocalModelManager.model) snapshot; download it once first")

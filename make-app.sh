@@ -24,7 +24,7 @@ swift native/Icon.swift "$stage/PandaDive.iconset"
 iconutil -c icns "$stage/PandaDive.iconset" -o "$r/PandaDive.icns"
 export MACOSX_DEPLOYMENT_TARGET=26.0
 swiftc -target arm64-apple-macosx26.0 -O -warnings-as-errors -parse-as-library \
-    native/PandaDive.swift native/Panel.swift native/DiveOrb.swift native/PandaAvatar.swift native/ActivityOverlay.swift native/Voice.swift native/VisionTypes.swift \
+    native/PandaDive.swift native/Panel.swift native/DiveOrb.swift native/PandaAvatar.swift native/ActivityOverlay.swift native/Voice.swift native/SpeechModels.swift native/VisionTypes.swift \
     native/VisionClient.swift native/HarnessClient.swift native/StepTrace.swift native/ScreenDriver.swift native/ScreenInput.swift native/VisionLoop.swift \
     native/ToolTypes.swift native/SystemTools.swift native/ConversationStore.swift native/AppleTools.swift native/MCPServer.swift native/HarnessAssistant.swift \
     native/MarkdownView.swift native/ToolCards.swift native/HarnessPicker.swift native/AssistantSession.swift native/LocalModelManager.swift native/Updater.swift native/ShortcutRecorder.swift \
@@ -35,6 +35,11 @@ if grep -qi FoundationModels "$stage/libraries"; then
     exit 1
 fi
 xcrun vtool -show-build "$c/MacOS/PandaDive" | grep -Eq 'minos 26\.0$'
+# Speech helper (Parakeet via FluidAudio, Whisper via WhisperKit). It produces no resource bundles.
+swift build -c release --package-path transcriber
+helper_bin=$(swift build -c release --package-path transcriber --show-bin-path)
+mkdir -p "$c/Helpers"
+cp "$helper_bin/pandadive-transcribe" "$c/Helpers/"
 # A stable Developer ID designated requirement keeps TCC grants across updates (ad-hoc pins the cdhash).
 # PANDADIVE_SIGN_IDENTITY overrides; '-' means ad-hoc. Hardened runtime + packaging/PandaDive.entitlements;
 # real identities are notarized with the notarytool keychain profile PANDADIVE_NOTARY_PROFILE (default pandadive-notary).
@@ -73,10 +78,16 @@ else
     fi
 fi
 # Submit $1 and wait; anything but Accepted fails the build and prints the notary log.
+# A network error (no status at all) resubmits, up to 3 attempts.
 notarize() {
-    xcrun notarytool submit "$1" --keychain-profile "$profile" --wait --output-format json > "$stage/notary.json" || true
-    id=$(plutil -extract id raw -o - "$stage/notary.json" 2>/dev/null || true)
-    result=$(plutil -extract status raw -o - "$stage/notary.json" 2>/dev/null || true)
+    for attempt in 1 2 3; do
+        xcrun notarytool submit "$1" --keychain-profile "$profile" --wait --output-format json > "$stage/notary.json" || true
+        id=$(plutil -extract id raw -o - "$stage/notary.json" 2>/dev/null || true)
+        result=$(plutil -extract status raw -o - "$stage/notary.json" 2>/dev/null || true)
+        [ -z "$result" ] && [ "$attempt" -lt 3 ] || break
+        echo "Notarization of $(basename "$1") got no status (network?); retrying ($attempt/3)" >&2
+        sleep 10
+    done
     echo "Notarization of $(basename "$1") ($id): $result"
     if [ "$result" != Accepted ]; then
         cat "$stage/notary.json" >&2
@@ -84,7 +95,8 @@ notarize() {
         exit 1
     fi
 }
-# The bundle has no nested code (single executable, no helpers or frameworks), so one signature covers it.
+# Inside-out: nested helper first (hardened runtime, no entitlements needed), then the app.
+sign --force --options runtime "$timestamp" --sign "$identity" "$c/Helpers/pandadive-transcribe"
 sign --force --options runtime "$timestamp" --entitlements packaging/PandaDive.entitlements --sign "$identity" "$stage/PandaDive.app"
 sign --verify --deep --strict --verbose=2 "$stage/PandaDive.app"
 if [ "$notarize" = 1 ]; then

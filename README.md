@@ -67,6 +67,12 @@ Use a coding CLI you already have and are signed in to: Claude Code (`claude`), 
 
 PandaDive gives the CLI its tools through a built-in MCP server (the app binary relays over a local socket). PandaDive sends the request, up to six previous turns and relevant tool results to that CLI, and its provider may process this data remotely. Changes such as creating an event, preparing a Mail draft, replacing the clipboard or running a shortcut show an approval card first; the Mail tool never sends for you. When no direct tool fits, the CLI can ask for **computer use**, which runs the screenshot-guided loop after you approve it.
 
+## Dictation
+
+Click the microphone, speak, and click it again: PandaDive transcribes on your Mac and puts the words in the request field for you to review. The default model is **Parakeet TDT 0.6B v3** (25 languages, runs on the Apple Neural Engine). Pick another in **Settings › Dictation**: Parakeet TDT 0.6B v2 (English), Whisper Large v3 Turbo, Small, Base or Tiny, any other WhisperKit model name, or Apple's built-in recognizer. Models download on first use (about 650 MB for Parakeet) into `~/Library/Application Support/PandaDive/SpeechModels`; Settings can download or delete them ahead of time. Audio never leaves the Mac.
+
+Transcription runs in a bundled helper, `PandaDive.app/Contents/Helpers/pandadive-transcribe`, built from `transcriber/` (a Swift package). `PandaDive --check-transcribe <16 kHz wav> [model]` runs the app's own client against it; `PANDADIVE_SPEECH_MODELS` overrides the models folder.
+
 ## Permissions
 
 In **System Settings → Privacy & Security**, grant PandaDive:
@@ -97,7 +103,8 @@ If a keychain prompt blocks `codesign`, the build stops after 120 seconds; click
 ## Tests
 
 ```sh
-./test-native.sh                                     # Swift test suites
+./test-native.sh                                     # Swift test suites + speech helper protocol
+(cd transcriber && ./test.sh)                        # + real Parakeet/Whisper smoke test (downloads models)
 app=dist-next/PandaDive.app/Contents/MacOS/PandaDive
 "$app" --self-test                                   # end-to-end checks in the built app
 "$app" --update-from dist-next/PandaDive.dmg --install-to /tmp/x/PandaDive.app  # updater verify + install, no relaunch
@@ -109,3 +116,5 @@ app=dist-next/PandaDive.app/Contents/MacOS/PandaDive
 PandaDive is released under the **MIT License with Attribution Requirement**; see [LICENSE](LICENSE). It is the MIT License plus one condition: any use, copy, fork or derivative, including binaries, apps and hosted services, must give visible credit to **"PandaDive by AICodeKing"** with a link to <https://github.com/aicodeking/PandaDive>, in its documentation and in its about or credits screen. Because of this condition it is not an OSI-approved license.
 
 Harness logos in `native/Logos` come from Simple Icons under CC0 (see `native/Logos/LICENSE.md`). GUI-Owl weights are downloaded from Hugging Face under their own license.
+
+Dictation uses [NVIDIA Parakeet TDT](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) models (CC-BY-4.0), [FluidAudio](https://github.com/FluidInference/FluidAudio) (Apache-2.0) and [WhisperKit](https://github.com/argmaxinc/WhisperKit) (MIT); models are downloaded on first use.
