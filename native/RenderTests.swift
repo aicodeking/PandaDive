@@ -9,7 +9,7 @@ struct RenderTests {
     private static var rendered = 0
     private static let directory = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0) }
 
-    private static func check(_ ok: Bool, _ name: String) {
+    static func check(_ ok: Bool, _ name: String) {
         if ok { passed += 1 }
         else { failed += 1; print("FAIL \(name)") }
     }
@@ -116,7 +116,7 @@ struct RenderTests {
         }
     }
 
-    private static func snapshot<V: View>(_ view: V, _ name: String, _ scheme: ColorScheme,
+    static func snapshot<V: View>(_ view: V, _ name: String, _ scheme: ColorScheme,
                                           width: CGFloat? = 440) async throws {
         let filename = "\(name)-\(scheme == .dark ? "dark" : "light").png"
         // ImageRenderer omits native glass and its child views. Host the real view hierarchy.
@@ -193,6 +193,108 @@ struct RenderTests {
         return false
     }
 
+    private static func historySettingsTests() {
+        let suite = "HistoryTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = ConversationStore(directory: root)
+        let local = LocalModelManager(root: root, health: { _ in nil })
+        func session() -> Session {
+            Session(defaults: defaults, secrets: MemorySecretStore(), transport: { _ in fatalError("Network") },
+                    localModel: local, conversation: store)
+        }
+        let first = session()
+        check(!first.shareChatsBetweenModes, "Sharing defaults to off")
+        first.shareChatsBetweenModes = true
+        VisionSettings(mode: .local).save(to: defaults)
+        let state = session()
+        check(state.shareChatsBetweenModes, "Sharing persists across sessions")
+        state.input = "Local request"
+        state.submit()
+        state.settings.mode = .bambooed
+        state.reset()
+        check(store.turns().map(\.mode) == ["local"], "Cancellation records the original mode")
+        check(store.recent(scope: .init(mode: "bambooed", shareChats: true)).isEmpty,
+              "Switching modes during a request cannot expose Local history")
+        state.shareChatsBetweenModes = false
+        check(!session().shareChatsBetweenModes, "Disabling sharing persists")
+    }
+
+    private final class MockScreen: ScreenDriver {
+        var captures = 0
+        func capture() async throws -> VisionObservation {
+            captures += 1
+            return VisionObservation(imageJPEG: Data([1]), thumbnailJPEG: Data([2]), screenWidth: 100, screenHeight: 100,
+                                     displayOriginX: 0, displayOriginY: 0, activeApp: "Fixture", windowTitle: "")
+        }
+        func perform(_ action: VisionAction, on observation: VisionObservation) async throws { fatalError("Unexpected input") }
+        func cancel() {}
+    }
+
+    private static func pairedScreenTests() async throws {
+        let suite = "PairedTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let pairing = MCPPairing(directory: root.appendingPathComponent("MCP"))
+        let store = ConversationStore(directory: root)
+        try store.append(mode: "bambooed", user: "Private request", assistant: "Private answer", status: .ok)
+        let secrets = MemorySecretStore()
+        try secrets.write("fixture", account: HTTPVisionClient.bambooedKeyAccount)
+        let state = Session(defaults: defaults, secrets: secrets, transport: { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            guard let data = request.httpBody else { return (Data(), response) } // warm-up
+            let body = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(body["conversation"] == nil)
+            let action: String
+            switch body["step"] as? Int {
+            case 1: action = #"{"kind":"conversation_history"}"#
+            case 2:
+                precondition((body["tool_output"] as? [String: Any])?["output"] as? String == "No conversation history available.")
+                action = #"{"kind":"read_file","path":"~/fixture"}"#
+            case 3:
+                precondition((body["tool_output"] as? [String: Any])?["output"] as? String == "Denied by user.")
+                action = #"{"kind":"answer","text":"Ready"}"#
+            default: fatalError("Unexpected step")
+            }
+            return (Data(#"{"model":"fixture","thought":"","action":\#(action)}"#.utf8), response)
+        }, conversation: store, pairing: pairing)
+        state.connectPairedClients()
+        let mac = MacScreenDriver()
+        state.makeDriver = { mac }
+        _ = state.guardedDriver(localRun: true)
+        check(mac.isLocal, "Local driver can use the privacy exception")
+        _ = state.guardedDriver()
+        check(!mac.isLocal, "External and OCR drivers always reset the Local exception")
+        let screen = MockScreen()
+        state.makeDriver = { screen }
+        let tools = SystemTools(approve: { _ in false })
+        state.running = true
+        do {
+            _ = try await pairing.computerUse("Read screen", tools)
+            check(false, "Busy panel accepted a paired request")
+        } catch VisionFailure.message { check(screen.captures == 0 && pairing.screenBusy(), "Busy refusal before capture") }
+        state.running = false
+        for _ in 0..<2 {
+            let reply = try await pairing.computerUse("Read screen", tools)
+            check(reply.result == "Ready" && reply.steps.isEmpty && !state.busy, "Fresh scoped paired run")
+        }
+        check(screen.captures == 6 && store.turns().count == 1, "Paired calls never save turns")
+        let audit = ConversationStore(directory: root.appendingPathComponent("MCP/Runs")).turns()
+        check(audit.map(\.mode) == ["bambooed", "bambooed"] && audit.allSatisfy {
+            $0.status == .ok && $0.assistant.isEmpty && $0.user == "computer_use"
+        }, "Isolated paired run metadata records provider without prompts or answers")
+        _ = try await pairing.screenText()
+        check(screen.captures == 7 && !state.busy, "Paired OCR uses the same guarded driver")
+    }
+
     private static func pickerTests(_ scheme: ColorScheme) async throws {
         let installed = Set(HarnessKind.allCases).subtracting([.agy, .kimi])
         let models: (HarnessKind) -> [HarnessModelChoice] = { _ in
@@ -215,6 +317,48 @@ struct RenderTests {
         let closed = HarnessMenu(mode: .constant(.bambooed), kind: .constant(.claude), model: .constant(""),
                                  installed: installed, models: models, expanded: nil, close: {})
         try await snapshot(closed, "menu-best", scheme, width: nil)
+        let suite = "RenderTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let state = Session(defaults: defaults, secrets: MemorySecretStore(), transport: { _ in fatalError("Network") },
+                            harnessDiscovery: HarnessDiscovery(searchDirectories: []) { _ in false },
+                            conversation: ConversationStore(directory: temp),
+                            pairing: MCPPairing(directory: temp.appendingPathComponent("MCP")))
+        state.presented = true
+        check(state.showingSetup, "First launch opens setup")
+        for step in ["provider", "permissions", "demo"] {
+            try await snapshot(DivePanel(state: state).frame(width: state.width, height: state.height),
+                               "setup-" + step, scheme, width: nil)
+            state.setup.advance()
+        }
+        check(!state.hasSheet, "Completed setup returns to the composer")
+        state.suggestions = Suggestions.chips(bundleID: "com.apple.Safari", selected: true)
+        check(state.showingSuggestions, "Empty composer shows suggestions")
+        try await snapshot(DivePanel(state: state).frame(width: state.width, height: state.height),
+                           "suggestions", scheme, width: nil)
+        state.choose(state.suggestions.last!)
+        check(!state.running && !state.input.isEmpty && !state.hasSheet, "Draft suggestion stays editable")
+        state.input = ""
+        state.suggestionsEnabled = false
+        check(defaults.bool(forKey: Suggestions.enabledKey) == false, "Suggestions switch persists")
+        state.showSettings = true
+        state.presented = true
+        state.updateQuota(VisionQuota(plan: "pro", monthlyLimit: 6000, monthlyUsed: 0, monthlyRemaining: 6000))
+        let client = state.makeClient(state.settings, state.secrets)
+        check(client is HTTPVisionClient && client.taskLimit == 75, "Bambooed task limit and client")
+        let controls = NSHostingView(rootView: ProviderSettings(state: state).providerControls
+            .padding(.horizontal, 20).padding(.top, 16).frame(width: state.width - 48).fixedSize(horizontal: false, vertical: true))
+        let needed = controls.fittingSize.height
+        check(state.providerLabel == "Bambooed" && needed > 0 && needed <= state.sheetHeight,
+              "Bambooed controls need \(needed) points within \(state.sheetHeight)")
+        try await snapshot(DivePanel(state: state).frame(width: state.width, height: state.height),
+                           "settings-bambooed", scheme, width: nil)
+        for tab in SettingsTab.allCases where tab != .provider {
+            state.settingsTab = tab
+            try await snapshot(DivePanel(state: state).frame(width: state.width, height: state.height),
+                               "settings-" + tab.rawValue.lowercased(), scheme, width: nil)
+        }
         try await snapshot(BestTag(), "best-tag", scheme, width: nil)
         try await snapshot(BestTag(inverted: true).padding(4).background(AnswerPalette(scheme: scheme).accent),
                            "best-tag-selected", scheme, width: nil)
@@ -313,7 +457,7 @@ struct RenderTests {
     }
 
     // The 3D panda: a deterministic posed frame per state, rendered offscreen.
-    private static func pandaTests() {
+    private static func pandaTests() async {
         let points = 40 * DiveOrb.overflow
         var frames = [PandaMood: Data]()
         for mood in PandaMood.allCases {
@@ -371,7 +515,11 @@ struct RenderTests {
         let idleRate = view.preferredFramesPerSecond
         view.rig.mood = .thinking
         view.rig.update(at: 50)
-        RunLoop.main.run(until: Date() + 0.1)
+        // onShown enqueues the frame-rate change on the main queue. Yield
+        // until that block runs even when this test resumes on the same queue.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
         check(idleRate == PandaSceneView.idleRate && view.preferredFramesPerSecond == 30, "Idle renders at a lower frame rate")
         let size = NSHostingView(rootView: DiveOrb(diameter: 40)).fittingSize
         let pill = NSHostingView(rootView: DiveOrb(diameter: 26, mood: .thinking)).fittingSize
@@ -382,7 +530,18 @@ struct RenderTests {
         _ = NSApplication.shared
         if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         parserTests()
-        pandaTests()
+        func approvalHeight(_ lines: Int) throws -> CGFloat {
+            let command = Array(repeating: "echo visible", count: lines).joined(separator: "\n")
+            let args = try JSONEncoder().encode(["command": command])
+            let event = ToolCallEvent(id: "approval", tool: "shell", title: "Shell",
+                                      arguments: String(decoding: args, as: UTF8.self), status: .needsConfirmation)
+            return NSHostingView(rootView: ApprovalCard(events: [event]).frame(width: 440)).fittingSize.height
+        }
+        check(try approvalHeight(13) > approvalHeight(12), "Approval exposes command past line 12")
+        historySettingsTests()
+        try await pairedScreenTests()
+        try await sessionTests()
+        await pandaTests()
         for kind in HarnessKind.allCases {
             check(HarnessLogo.marks[kind]?.isValid == true, "\(kind.rawValue) vector")
         }

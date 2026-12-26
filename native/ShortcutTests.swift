@@ -2,8 +2,11 @@ import AppKit
 import Carbon.HIToolbox
 
 @main
+@MainActor
 struct ShortcutTests {
+    static var checks = 0
     static func check(_ ok: Bool, _ msg: String, line: Int = #line) {
+        checks += 1
         if !ok { print("FAIL line \(line): \(msg)"); exit(1) }
     }
 
@@ -46,6 +49,18 @@ struct ShortcutTests {
         check(LaunchShortcut.load(d) == s, "save/load")
         d.set(Data("junk".utf8), forKey: LaunchShortcut.defaultsKey)
         check(LaunchShortcut.load(d) == .default, "junk load")
+        check(LaunchShortcut.dictate.label == "⌃⌥D", "dictation default")
+        check(LaunchShortcut.rewrite.label == "⌃⌥R", "rewrite default")
+        s.save(d)
+        LaunchShortcut.fallback.save(d, forKey: "other", fallback: .dictate)
+        check(LaunchShortcut.load(d, forKey: "other", fallback: .dictate) == .fallback, "custom load")
+        LaunchShortcut.dictate.save(d, forKey: "other", fallback: .dictate)
+        check(d.data(forKey: "other") == nil && LaunchShortcut.load(d) == s, "reset leaves launch intact")
+        d.set(Data("junk".utf8), forKey: "other")
+        check(LaunchShortcut.load(d, forKey: "other", fallback: .rewrite) == .rewrite, "custom fallback")
+        let field = ShortcutRecorderField(shortcut: s, resetTo: .rewrite, name: "Rewrite") { _ in nil }
+        check(field.resetTo == .rewrite && field.name == "Rewrite", "custom field")
+        check(ShortcutRecorderField(shortcut: s, onChange: { _ in nil }).resetTo == .default, "launch field")
 
         // Registrar: fake closures
         final class Tok { let s: LaunchShortcut; init(_ s: LaunchShortcut) { self.s = s } }
@@ -67,6 +82,6 @@ struct ShortcutTests {
         let bad = LaunchShortcut(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: cmd)
         check((try? r.apply(bad).get()) == nil && live == [s], "invalid rejected before register")
 
-        print("PASS ShortcutTests")
+        print("PASS ShortcutTests (\(checks) checks)")
     }
 }

@@ -16,7 +16,9 @@ final class Session: ObservableObject {
         }
     }
     @Published var running = false { didSet { activityChanged() } }
-    var busy: Bool { running || listening }
+    var externalScreen: ExternalScreenRun?
+    @Published private var dictatingAnywhere = false
+    var busy: Bool { running || listening || dictatingAnywhere }
     var activityChanged: () -> Void = {}
     var reveal: () -> Void = {}
     @Published var detail = ""
@@ -48,13 +50,14 @@ final class Session: ObservableObject {
             }
         }
     }
+    @Published var settingsTab = SettingsTab.provider
     @Published var showSettings = false {
         didSet {
             guard showSettings != oldValue else { return }
             if showSettings {
                 harnessStatuses = harnessDiscovery.discover()
                 loadAccount()
-            } else { cancelSettingsWork() }
+            } else { cancelSettingsWork(); settingsTab = .provider; routineDraft = nil }
             layoutChanged()
         }
     }
@@ -70,11 +73,38 @@ final class Session: ObservableObject {
     @Published var apiKey = ""
 
     let defaults: UserDefaults
+    /// "Fast programs" and "Remember tasks that worked". Off unless the user turns them on.
+    @Published var reflex: ReflexSettings {
+        didSet { if reflex != oldValue { reflex.save(to: defaults) } }
+    }
+    /// One reader for the app's lifetime; it reads the display of the run's newest capture.
+    lazy var controlReader: ControlReader<AXControlNode> = ControlReader(display: { [weak self] in
+        self?.visionLoop?.captureDisplay
+    })
+    /// Tasks that worked, on this Mac only.
+    let recipes = RecipeStore(checks: ProgramRunner.checks)
+    private static let sharingKey = "app.pandadive.shareChatsBetweenModes"
+    @Published var shareChatsBetweenModes: Bool {
+        didSet { defaults.set(shareChatsBetweenModes, forKey: Self.sharingKey) }
+    }
     let secrets: any SecretStore
     let conversation: ConversationStore
     @Published private(set) var newChatStarted = false
     let localModel: LocalModelManager
     let dictation: DictationModels
+    let dictateAnywhere: DictateAnywhere
+    let setup: OnboardingState
+    let pairing: MCPPairing
+    @Published var suggestions: [SuggestionChip] = [] {
+        didSet { if suggestions.isEmpty != oldValue.isEmpty { layoutChanged() } }
+    }
+    private var suggestionTask: Task<Void, Never>?
+    @Published var suggestionsEnabled: Bool {
+        didSet {
+            defaults.set(suggestionsEnabled, forKey: Suggestions.enabledKey)
+            if !suggestionsEnabled { clearSuggestions() }
+        }
+    }
     private let transport: HTTPTransport?
     private let harnessDiscovery: HarnessDiscovery
     private let makeHarnessClient: @MainActor (VisionSettings) -> CLIVisionClient
@@ -84,8 +114,12 @@ final class Session: ObservableObject {
     init(defaults: UserDefaults = .standard, secrets: any SecretStore = FileSecretStore(),
          transport: HTTPTransport? = nil, harnessDiscovery: HarnessDiscovery = .default,
          harnessRunner: HarnessProcessRunner? = nil, localModel: LocalModelManager? = nil,
-         conversation: ConversationStore = ConversationStore()) {
+         conversation: ConversationStore = ConversationStore(), pairing: MCPPairing? = nil) {
         self.defaults = defaults
+        self.pairing = pairing ?? .shared
+        dictateAnywhere = DictateAnywhere(defaults: defaults)
+        suggestionsEnabled = defaults.object(forKey: Suggestions.enabledKey) as? Bool ?? true
+        shareChatsBetweenModes = defaults.bool(forKey: Self.sharingKey)
         self.conversation = conversation
         self.localModel = localModel ?? LocalModelManager()
         self.localModel.url = VisionSettings.load(from: defaults).localURL
@@ -94,16 +128,54 @@ final class Session: ObservableObject {
         self.transport = transport
         self.harnessDiscovery = harnessDiscovery
         self.harnessRunner = harnessRunner
-        harnessStatuses = harnessDiscovery.discover()
+        let discovered = harnessDiscovery.discover()
+        harnessStatuses = discovered
         settings = VisionSettings.load(from: defaults)
+        reflex = ReflexSettings.load(from: defaults)
+        setup = OnboardingState(hasSavedKey: (try? secrets.read(account: HTTPVisionClient.bambooedKeyAccount)) != nil,
+                                hasHarness: discovered.contains(where: \.installed),
+                                hasConversations: FileManager.default.fileExists(atPath: conversation.fileURL.path),
+                                defaults: defaults)
         makeHarnessClient = { CLIVisionClient(settings: $0, discovery: harnessDiscovery, runner: harnessRunner) }
-        makeClient = { [makeHarnessClient] settings, secrets in
-            switch settings.mode {
-            case .harness: return makeHarnessClient(settings)
-            case .local, .bambooed: return HTTPVisionClient(settings: settings, secrets: secrets, transport: transport)
-            }
+        setup.onChange = { [weak self] in
+            self?.objectWillChange.send()
+            self?.layoutChanged()
         }
         dictation.onSelect = { [weak self] in self?.objectWillChange.send() }
+        dictateAnywhere.activityChanged = { [weak self] active in
+            self?.dictatingAnywhere = active
+            self?.activityChanged()
+        }
+    }
+
+    func clearSuggestions() {
+        suggestionTask?.cancel()
+        suggestionTask = nil
+        suggestions = []
+    }
+
+    func loadSuggestions(for app: NSRunningApplication?) {
+        clearSuggestions()
+        guard suggestionsEnabled, setup.step == .done, !busy, !showSettings, !expanded, !editing else { return }
+        suggestionTask = Task { [weak self] in
+            let chips = await Suggestions.load(for: app)
+            guard let self, !Task.isCancelled, presented, !busy, !showSettings, !editing, !expanded else { return }
+            suggestions = chips
+        }
+    }
+
+    func choose(_ chip: SuggestionChip) {
+        guard !busy else { return }
+        clearSuggestions()
+        input = settings.mode == .bambooed ? chip.bambooedPrompt ?? chip.prompt : chip.prompt
+        if chip.submit { submit() } else { focus += 1 }
+    }
+
+    func openSetupProvider(connect: Bool) {
+        if connect { settings.mode = .bambooed }
+        settingsTab = .provider
+        showSettings = true
+        if connect && !signedIn { signIn() }
     }
 
     var providerLabel: String {
@@ -142,9 +214,10 @@ final class Session: ObservableObject {
 
     /// Saves a finished turn. Chips are the tool calls shown with the answer.
     private func record(_ answer: String, _ status: ConversationTurn.Status) {
+        guard let run else { return }
         let tools = events.map { $0.chipLabel + ($0.status == .succeeded ? " ✓" : $0.status == .failed ? " ✕" : "") }
         do {
-            try conversation.append(mode: settings.mode.rawValue, user: submittedRequest, assistant: answer,
+            try conversation.append(mode: run.scope.mode, user: submittedRequest, assistant: answer,
                                     status: status, tools: tools)
         } catch {
             NSLog("PandaDive couldn’t save the conversation: %@", error.localizedDescription)
@@ -223,6 +296,7 @@ final class Session: ObservableObject {
         do {
             try secrets.write(key, account: HTTPVisionClient.bambooedKeyAccount)
             signedIn = true
+            routines.updateMeetingDefault(hasBambooedKey: true)
             refreshQuota()
         } catch {
             settingsError = error.localizedDescription
@@ -251,6 +325,7 @@ final class Session: ObservableObject {
         cancelSettingsWork()
         do {
             try secrets.delete(account: HTTPVisionClient.bambooedKeyAccount)
+            routines.updateMeetingDefault(hasBambooedKey: false)
             signedIn = false
             quota = nil
         } catch {
@@ -318,7 +393,13 @@ final class Session: ObservableObject {
         }
     }
 
-    var makeClient: @MainActor (VisionSettings, any SecretStore) -> any VisionClient
+    lazy var makeClient: @MainActor (VisionSettings, any SecretStore) -> any VisionClient = {
+        [makeHarnessClient, transport] settings, secrets in
+        if settings.mode == .harness { return makeHarnessClient(settings) }
+        return HTTPVisionClient(settings: settings, secrets: secrets, transport: transport)
+    }
+    var appNative: AppleToolbox.Native?
+    var appCommand: AppleToolbox.Command?
     var makeDriver: @MainActor () -> any ScreenDriver = { MacScreenDriver() }
     private let harnessRunner: HarnessProcessRunner?
     private var run: AssistantSession?
@@ -344,7 +425,163 @@ final class Session: ObservableObject {
         let streamed = tools.count != segments.count
         return streamed || response.isEmpty ? segments : segments + [.text(response)]
     }
-    func decide(_ id: String, _ allow: Bool) { run?.decide(id, allow: allow) }
+    func receive(_ event: ToolCallEvent) {
+        if let i = events.firstIndex(where: { $0.id == event.id }) { events[i] = event }
+        else { events.append(event) }
+    }
+
+    // The same approval queue owns live tool calls and post-run undo. Never
+    // block the main actor with a modal alert while the screen loop is waiting.
+    @Published private var approvals = [String: CheckedContinuation<Bool, Never>]()
+    private var hideAfterApproval = false
+    func confirm(_ event: ToolCallEvent) async -> Bool {
+        guard running, !Task.isCancelled, approvals[event.id] == nil else { return false }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if approvals.isEmpty { hideAfterApproval = !presented && visionState != .finished }
+                approvals[event.id] = continuation
+                if !presented { reveal() }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.decide(event.id, false) }
+        }
+    }
+    func cancelApprovals() {
+        let pending = approvals
+        approvals.removeAll()
+        hideAfterApproval = false
+        for decision in pending.values { decision.resume(returning: false) }
+    }
+    func decide(_ id: String, _ allow: Bool) {
+        guard let decision = approvals.removeValue(forKey: id) else { return }
+        if let index = events.firstIndex(where: { $0.id == id }) {
+            events[index].status = allow ? .running : .cancelled
+        }
+        if approvals.isEmpty && hideAfterApproval {
+            hideAfterApproval = false
+            dismiss()
+        }
+        decision.resume(returning: allow)
+    }
+
+    private var receiptPolicy: RoutinePolicy?
+    func requestUndo(_ change: RunReceipt.Change) {
+        guard !busy, let undo = change.undo, !undo.done, !undo.busy,
+              events.contains(where: { $0.receipt.changes.contains(change) }) else { return }
+        let inverse: String
+        switch change.tool {
+        case "calendar_create_event": inverse = "calendar_delete"
+        case "calendar_delete": inverse = "calendar_create_event"
+        case "calendar_update": inverse = "calendar_update"
+        case "notes_create": inverse = "notes_delete"
+        case "reminders_create": inverse = "reminders_delete"
+        default: return
+        }
+        do { try receiptPolicy?.require(inverse, ["id": change.itemID]) }
+        catch { undo.deny(error.localizedDescription); return }
+        let args = (try? JSONEncoder().encode(["change": change.summary])) ?? Data()
+        let event = ToolCallEvent(id: "undo:\(UUID())", tool: "undo", title: "Undo",
+                                  arguments: String(decoding: args, as: UTF8.self),
+                                  status: .needsConfirmation, bundleID: change.bundleID)
+        let stamp = generation
+        running = true
+        receive(event)
+        task = Task {
+            let approved = await confirm(event)
+            guard generation == stamp, !Task.isCancelled else { return }
+            if approved { await undo.perform() } // inverse re-reads the live revision after approval
+            guard generation == stamp else { return }
+            events.removeAll { $0.id == event.id }
+            task = nil
+            running = false
+        }
+    }
+
+    private weak var visionLoop: VisionLoop?
+    @Published private(set) var visionState: VisionRunState = .finished
+    private(set) var allowsSteering = false
+    var onVisionState: (VisionRunState, Bool) -> Void = { _, _ in }
+    func follow(_ loop: VisionLoop, mode: VisionProviderMode) {
+        visionLoop = loop
+        allowsSteering = mode == .bambooed
+        loop.onStateChange = { [weak self, weak loop] state in
+            guard let self, let loop, visionLoop === loop else { return }
+            let previous = visionState
+            visionState = state
+            onVisionState(state, allowsSteering)
+            // A synchronous observer may stop or supersede the run.
+            guard visionLoop === loop, visionState == state else { return }
+            if case .asking = state {
+                if !presented { reveal() }
+            } else if case .asking = previous, approvals.isEmpty, presented {
+                dismiss()
+            }
+            layoutChanged()
+        }
+    }
+    func detach(_ loop: VisionLoop) {
+        guard visionLoop === loop else { return }
+        visionLoop = nil
+        loop.onStateChange = { _ in }
+        visionState = .finished
+        allowsSteering = false
+        onVisionState(.finished, false)
+    }
+    func pause() { visionLoop?.pause() }
+    func resume(_ note: String?) {
+        if case .asking = visionState { visionLoop?.resume(note: note) }
+        else { visionLoop?.resume(note: allowsSteering ? note : nil) }
+    }
+    func steer(_ note: String) {
+        if allowsSteering && visionState == .running { visionLoop?.steer(note) }
+    }
+    var showingControls: Bool { visionState != .finished && approvals.isEmpty }
+
+    lazy var routines = RoutineScheduler(store: RoutineStore(directory: conversation.directory),
+        hasBambooedKey: (try? secrets.read(account: HTTPVisionClient.bambooedKeyAccount)).map(validBearer) == true,
+        isBusy: { [weak self] in
+            guard let self, !shuttingDown else { return true }
+            // Keep a draft, open settings or a just-finished answer on screen.
+            return busy || (presented && !(showSettings && settingsTab == .routines))
+        },
+        runner: { [weak self] request in
+            guard let self else { throw CancellationError() }
+            return try await runRoutine(request)
+        }, openResult: { [weak self] result in self?.openRoutineResult(result) })
+    var routineDraft: Routine?
+    private var pendingResult: RoutineResult?
+    @Published private(set) var resultMode: VisionProviderMode?
+    @Published private(set) var canSaveRoutine = false
+    func openRoutines(save: Bool = false) {
+        guard !busy else { return }
+        routineDraft = nil
+        if save, canSaveRoutine, let resultMode {
+            routineDraft = Routine(name: String(submittedRequest.prefix(48)), prompt: submittedRequest, mode: resultMode)
+        }
+        settingsTab = .routines
+        showSettings = true
+        reveal()
+    }
+    func openRoutineResult(_ result: RoutineResult) {
+        guard !busy else { pendingResult = result; return }
+        reset()
+        resultMode = result.mode
+        submittedRequest = result.name
+        response = result.text
+        error = result.failed
+        detail = result.failed ? "Routine failed" : "Done"
+        reveal()
+    }
+    func runRoutine(_ request: RoutineRun) async throws -> String {
+        try Task.checkCancellation()
+        guard !busy else { throw RoutineError("PandaDive is busy.") }
+        var outcome: Result<String, Error>?
+        start(request.prompt, routine: request) { outcome = $0 }
+        guard let task else { throw CancellationError() }
+        await task.value
+        guard let outcome, !task.isCancelled else { throw CancellationError() }
+        return try outcome.get()
+    }
     func updateQuota(_ limits: VisionQuota) { quota = limits }
     private(set) var task: Task<Void, Never>?
     var onActivity: (DiveActivity?) -> Void = { _ in }
@@ -358,14 +595,19 @@ final class Session: ObservableObject {
     private var heard = false
     private var voiceLimit: Task<Void, Never>?
 
-    var expanded: Bool { !response.isEmpty || !events.isEmpty || (running && settings.mode == .harness) }
+    var expanded: Bool { showingControls || !response.isEmpty || !events.isEmpty || (running && resultMode == .harness) }
     var editing: Bool { !input.isEmpty || listening }
     @Published private(set) var editingRow = false
     var rowWidth: CGFloat {
         if editingRow || (expanded && settings.mode == .harness) { return 520 }
         return expanded && !showSettings && !error ? 348 : 460
     }
-    var width: CGFloat { 48 + (showSettings ? 620 : expanded ? 520 : rowWidth) }
+    var showingSetup: Bool { !showSettings && !busy && !expanded && !editing && setup.step != .done }
+    var showingSuggestions: Bool {
+        !showSettings && !busy && !expanded && !editing && !showingSetup && !suggestions.isEmpty
+    }
+    var hasSheet: Bool { showSettings || expanded || showingSetup || showingSuggestions }
+    var width: CGFloat { 48 + (showSettings ? 620 : expanded || showingSetup || showingSuggestions ? 520 : rowWidth) }
     @Published private var contentHeight: CGFloat = 46
     func measureReply(_ height: CGFloat) {
         guard expanded, !showSettings else { return }
@@ -376,10 +618,13 @@ final class Session: ObservableObject {
     }
     var responseHeight: CGFloat { 64 + contentHeight + (recovery == nil ? 0 : 52) }
     var sheetHeight: CGFloat {
-        if showSettings { return settings.mode == .harness ? 334 : 302 }
+        if showSettings { return 430 }
+        if showingControls { return contentHeight }
+        if showingSetup { return setup.step == .permissions ? 250 : 198 }
+        if showingSuggestions { return 32 }
         return expanded ? responseHeight : 0
     }
-    var height: CGFloat { 84 + (showSettings || expanded ? 20 + sheetHeight : 0) }
+    var height: CGFloat { 84 + (hasSheet ? 20 + sheetHeight : 0) }
 
     // Collapse only after the departing settings sheet or composer row has finished
     // its transition. A new request, edit, reset or reopen invalidates pending shrinks.
@@ -431,17 +676,25 @@ final class Session: ObservableObject {
         !busy && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private func clearRun(clearInput: Bool) {
-        if running && !submittedRequest.isEmpty {
+        if running && run != nil && !submittedRequest.isEmpty {
             let streamed = segments.compactMap { if case .text(let text) = $0 { text } else { nil } }.joined(separator: "\n\n")
             record(streamed.isEmpty ? response : streamed, .cancelled)
         }
         clearing = true
+        clearSuggestions()
         defer { clearing = false }
         generation += 1
         foldingSettings = nil
         narrowingRow = nil
         onActivity(nil)
         submittedRequest = ""
+        resultMode = nil
+        canSaveRoutine = false
+        receiptPolicy = nil
+        cancelApprovals()
+        if let visionLoop { detach(visionLoop) }
+        externalScreen?.cancel()
+        externalScreen = nil
         task?.cancel()
         task = nil
         run?.stop()
@@ -466,11 +719,24 @@ final class Session: ObservableObject {
         clearRun(clearInput: false)
         resize()
     }
+    private var shuttingDown = false
+    func shutdown() {
+        shuttingDown = true
+        activityChanged = {}
+        pendingResult = nil
+        reset()
+    }
+
     func close() {
+        if dictatingAnywhere { dictateAnywhere.cancel() }
         // Leave the host at its current size during retraction. AppDelegate
         // lays out the cleared state before the next summon.
         clearRun(clearInput: true)
         dismiss()
+        if let result = pendingResult {
+            pendingResult = nil
+            openRoutineResult(result)
+        }
     }
     func dictate() {
         if listening { voice.stop(); return }
@@ -507,28 +773,40 @@ final class Session: ObservableObject {
     }
     func submit() {
         guard ready else { return }
-        let request = input
+        start(input, routine: nil)
+    }
+
+    private func start(_ request: String, routine: RoutineRun?,
+                       completion: @escaping (Result<String, Error>) -> Void = { _ in }) {
         reset()
         let stamp = generation
         submittedRequest = request
-        let submission = AssistantSession(panel: self, discovery: harnessDiscovery, runner: harnessRunner)
+        let mode = routine?.mode ?? settings.mode
+        resultMode = mode
+        let submission = AssistantSession(panel: self, discovery: harnessDiscovery, runner: harnessRunner, routine: routine)
         run = submission
         running = true
         detail = "Working…"
-        if settings.mode == .harness { layoutChanged() } else { dismiss() }
+        if mode == .harness {
+            layoutChanged()
+            if routine?.policy == nil && !presented { reveal() }
+        } else { dismiss() }
         guard generation == stamp else { return }
-        let previous = conversation.recent()
-        let local = settings.mode == .local ? localModel : nil
+        let local = mode == .local ? localModel : nil
         task = Task { [weak self] in
             do {
+                if mode == .local { try routine?.policy?.require("computer_use", ["goal": request]) }
                 if let local {
                     self?.detail = "Starting local model…"
                     try await local.ensureReady()
+                    try Task.checkCancellation()
                     self?.detail = "Working…"
                 }
-                let answer = try await submission.run(request, history: previous)
+                let answer = try await submission.run(request)
+                completion(.success(answer))
                 self?.finish(answer, stamp: stamp)
             } catch {
+                completion(.failure(error))
                 self?.finish(error.localizedDescription, stamp: stamp, failure: error)
             }
         }
@@ -537,11 +815,13 @@ final class Session: ObservableObject {
     private func finish(_ message: String, stamp: Int, failure: Error? = nil) {
         guard generation == stamp, running, !Task.isCancelled else { return }
         task = nil
-        run = nil
         for i in events.indices where events[i].status == .running || events[i].status == .needsConfirmation {
             events[i].status = .cancelled
         }
         record(message, failure == nil ? .ok : failure is CancellationError ? .cancelled : .failed)
+        receiptPolicy = run?.policy
+        canSaveRoutine = failure == nil && !submittedRequest.isEmpty
+        run = nil
         error = failure != nil
         recovery = Recovery(failure as? VisionFailure)
         if !error && input == submittedRequest { input = "" }
@@ -551,7 +831,11 @@ final class Session: ObservableObject {
         guard generation == stamp else { return }
         onActivity(nil)
         guard generation == stamp else { return }
-        reveal()
+        if receiptPolicy == nil || presented || events.contains(where: { !$0.receipt.changes.isEmpty }) { reveal() }
+        if let result = pendingResult, !presented {
+            pendingResult = nil
+            openRoutineResult(result)
+        }
     }
 }
 
@@ -607,7 +891,7 @@ struct DiveGlass<S: InsettableShape>: ViewModifier {
     }
 }
 
-private struct DiveButton: ButtonStyle {
+struct DiveButton: ButtonStyle {
     enum Kind { case glass, lit, plain, compact, secondary, primary }
     var kind: Kind = .secondary
 
@@ -707,9 +991,17 @@ private struct Reply: View {
                     .foregroundStyle(state.error ? DiveColor.issue : DiveColor.secondary)
                 Text(verbatim: heading).lineLimit(1).truncationMode(.tail).help(heading)
                 Spacer(minLength: 0)
+                if let mode = state.resultMode, mode != state.settings.mode {
+                    Text(mode.title).font(.caption)
+                }
                 if state.running {
                     ProgressView().controlSize(.small)
                 } else if state.recovery == nil {
+                    if state.canSaveRoutine {
+                        Button { state.openRoutines(save: true) } label: {
+                            Label("Save as routine", systemImage: "clock.arrow.circlepath")
+                        }.buttonStyle(DiveButton(kind: .compact)).help("Save as routine")
+                    }
                     CopyButton(value: state.response).buttonStyle(DiveButton(kind: .compact)).padding(.horizontal, -6)
                 }
             }
@@ -723,7 +1015,8 @@ private struct Reply: View {
                         if answer.isEmpty {
                             Text(state.detail).font(.system(size: 13))
                         } else {
-                            AnswerTimeline(segments: answer, events: state.events, onConfirm: state.decide)
+                            AnswerTimeline(segments: answer, events: state.events, onConfirm: state.decide,
+                                           showReceipt: !state.running, onUndo: state.requestUndo)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -749,475 +1042,6 @@ private struct Reply: View {
 }
 
 // MARK: - Provider settings
-
-private struct SettingField: ViewModifier {
-    @Environment(\.colorSchemeContrast) private var contrast
-    @FocusState private var focused: Bool
-
-    func body(content: Content) -> some View {
-        content.textFieldStyle(.plain).focused($focused)
-            .padding(.horizontal, 12).frame(height: 32)
-            .modifier(DiveGlass(shape: RoundedRectangle(cornerRadius: 10), fallback: DiveColor.raised))
-            .overlay(RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(contrast == .increased ? DiveColor.secondary : DiveColor.line))
-            .overlay {
-                if focused {
-                    RoundedRectangle(cornerRadius: 12).stroke(DiveColor.raised, lineWidth: 4).padding(-2)
-                    RoundedRectangle(cornerRadius: 13).stroke(DiveColor.accent, lineWidth: 2).padding(-3)
-                }
-            }
-    }
-}
-
-private struct UpdateSettings: View {
-    @ObservedObject var updater: Updater
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Toggle("Install updates automatically", isOn: $updater.autoInstall)
-                    .toggleStyle(.switch).controlSize(.small).foregroundStyle(DiveColor.ink)
-                    .disabled(!updater.enabled)
-                Spacer(minLength: 0)
-                Button(updater.checking ? "Checking…" : "Check now") { updater.checkNow() }
-                    .controlSize(.small).disabled(!updater.enabled || updater.checking)
-            }
-            Text(verbatim: updater.status).font(.system(size: 12)).foregroundStyle(DiveColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
-private struct ProviderSettings: View {
-    @ObservedObject var state: Session
-    @Namespace private var selection
-    @FocusState private var focusedProvider: VisionProviderMode?
-    @Environment(\.colorSchemeContrast) private var contrast
-    @AppStorage(ToolApproval.key) private var askBeforeTools = false
-    private var local: Bool { state.settings.mode == .local }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Text("Settings").font(.system(size: 15, weight: .semibold))
-                    Text("· Provider").foregroundStyle(DiveColor.secondary)
-                    Spacer(minLength: 0)
-                    Button(state.newChatStarted ? "New chat started" : "New chat") { state.newChat() }
-                        .controlSize(.small).disabled(state.running || state.newChatStarted)
-                        .help("Archive this conversation and start fresh")
-                }
-                GlassEffectContainer {
-                    HStack(spacing: 0) {
-                        provider(.bambooed, "Bambooed")
-                        provider(.local, "Local Model")
-                        provider(.harness, "CLI Harness")
-                    }
-                }
-                .padding(2)
-                .background(DiveColor.ink.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
-                .accessibilityElement(children: .contain).accessibilityLabel("Model provider")
-                Text(verbatim: state.settings.mode.benefit).font(.system(size: 12))
-                    .foregroundStyle(DiveColor.secondary).fixedSize(horizontal: false, vertical: true)
-                Toggle("Ask before running commands and changing files", isOn: $askBeforeTools)
-                    .toggleStyle(.switch).controlSize(.small).foregroundStyle(DiveColor.ink)
-                    .help("When off, shell, AppleScript and file edits run without asking.")
-                if state.settings.mode == .harness {
-                    harnessControls
-                } else {
-                    if local {
-                        localControls
-                    } else {
-                        serverControls
-                        bambooedControls
-                    }
-                }
-                DictationSettings(store: state.dictation)
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Launch shortcut").foregroundStyle(DiveColor.ink)
-                    Spacer(minLength: 0)
-                    ShortcutRecorderField(shortcut: state.launchShortcut, onChange: state.changeShortcut)
-                }
-                if let updater = state.updater { UpdateSettings(updater: updater) }
-            }
-            .font(.system(size: 13, weight: .medium)).buttonStyle(DiveButton())
-            .padding(.horizontal, 20).padding(.vertical, 16)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-        .onAppear { focusedProvider = state.settings.mode }
-        .onChange(of: state.focus) { focusedProvider = state.settings.mode }
-    }
-
-    private func provider(_ mode: VisionProviderMode, _ title: String) -> some View {
-        let selected = mode == state.settings.mode
-        return Button { state.settings.mode = mode } label: {
-            HStack(spacing: 5) {
-                Text(title).minimumScaleFactor(0.8)
-                if mode == .bambooed { BestTag(inverted: selected) }
-            }
-                .foregroundStyle(selected ? DiveColor.surface : DiveColor.ink)
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .modifier(DiveGlass(shape: RoundedRectangle(cornerRadius: 8), interactive: true,
-                                    active: selected, prominent: selected))
-                .glassEffectID(selected ? "provider" : nil, in: selection)
-        }
-        .buttonStyle(DiveButton(kind: .plain))
-        .focused($focusedProvider, equals: mode)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(mode.benefit)
-    }
-
-    private var serverControls: some View {
-        HStack(spacing: 8) {
-            Text(local ? "Local URL" : "Bambooed URL").foregroundStyle(DiveColor.secondary)
-            // A saved bearer token must never follow edits to the server address.
-            TextField(local ? "Local URL" : "Bambooed URL",
-                      text: local ? $state.settings.localURL : $state.settings.bambooedURL)
-                .font(.system(size: 13, design: .monospaced)).modifier(SettingField())
-                .disabled(!local && state.signedIn)
-                .help(!local && state.signedIn ? "Sign out to change the server" : "Server URL")
-            if local {
-                Button("Test") { state.testLocal() }.disabled(state.checking)
-            }
-        }
-    }
-
-    private func harnessChoice(_ item: HarnessStatus) -> some View {
-        let selected = item.kind == state.settings.harnessKind
-        let outline = contrast == .increased ? DiveColor.secondary : DiveColor.line
-        return Button { state.settings.harnessKind = item.kind } label: {
-            HStack(spacing: 8) {
-                Circle().strokeBorder(selected ? DiveColor.accent : DiveColor.secondary,
-                                      lineWidth: selected ? 4 : 1.5).frame(width: 14, height: 14)
-                Text(item.kind.shortLabel).foregroundStyle(DiveColor.ink)
-                Spacer(minLength: 0)
-                if item.installed {
-                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                }
-            }
-            .padding(.horizontal, 10).frame(height: 32)
-            .modifier(DiveGlass(shape: RoundedRectangle(cornerRadius: 10),
-                                tint: selected ? DiveColor.glassTint : nil, fallback: DiveColor.raised, interactive: true))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selected ? DiveColor.accent : outline))
-        }
-        .buttonStyle(DiveButton(kind: .plain))
-        .accessibilityLabel(item.kind.displayName)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityValue(item.installed ? "Installed" : "Not installed")
-        .help(item.executablePath ?? "\(item.kind.displayName) is not installed")
-    }
-
-    @ViewBuilder private var harnessControls: some View {
-        let kind = state.settings.harnessKind
-        let path = state.harnessStatuses.first { $0.kind == kind }?.executablePath
-        let location = path ?? "Install \(kind.displayName) (\(kind.executableName)) and reopen Settings."
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 8)], spacing: 8) {
-            ForEach(state.harnessStatuses, id: \.kind) { harnessChoice($0) }
-        }
-        Text(verbatim: location).lineLimit(1).truncationMode(.middle).help(location)
-            .font(.system(size: 13, design: path == nil ? .default : .monospaced))
-            .foregroundStyle(DiveColor.secondary).textSelection(.enabled)
-        HStack(spacing: 8) {
-            Text("Model").frame(width: 52, alignment: .leading).foregroundStyle(DiveColor.secondary)
-            TextField(kind == .dsh ? "ACP profile default" : "Default harness model", text: $state.settings.harnessModel)
-                .modifier(SettingField())
-            Button("Test") { state.testHarness() }.disabled(state.checkingHarness || path == nil)
-        }
-        let hint = kind == .dsh ? "DSH uses the model configured in its ACP profile." :
-            "Leave Model blank to use the harness default."
-        status(state.checkingHarness ? "Checking \(kind.shortLabel)…" :
-                state.harnessStatusText.isEmpty ? hint : state.harnessStatusText,
-               connected: !state.harnessStatusText.isEmpty)
-            .padding(.leading, 60)
-    }
-
-    private func status(_ message: String, connected: Bool = false) -> some View {
-        let issue = !state.settingsError.isEmpty
-        let text = issue ? state.settingsError : message
-        return HStack(spacing: 7) {
-            if state.checking || state.checkingHarness {
-                ProgressView().controlSize(.mini)
-            } else if issue || connected {
-                Image(systemName: issue ? "exclamationmark.triangle" : "checkmark.circle.fill")
-            }
-            Text(verbatim: text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-        }
-        .font(.system(size: 13))
-        .foregroundStyle(issue ? DiveColor.issue : connected ? DiveColor.accent : DiveColor.secondary)
-    }
-
-    @ViewBuilder private var localControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Local model · GUI-Owl 1.5 + owl_lora").font(.system(size: 13, weight: .semibold))
-            LocalModelStatus(manager: state.localModel)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .modifier(DiveGlass(shape: RoundedRectangle(cornerRadius: 12), fallback: DiveColor.raised))
-        DisclosureGroup("Advanced") {
-            VStack(alignment: .leading, spacing: 8) {
-                serverControls
-                status(state.checking ? "Checking local model…" :
-                        state.health.isEmpty ? "Point at another loopback server, or test this one." : state.health,
-                       connected: !state.health.isEmpty)
-            }.padding(.top, 6)
-        }
-        .foregroundStyle(DiveColor.secondary)
-    }
-
-    @ViewBuilder private var bambooedControls: some View {
-        if state.signedIn {
-            HStack {
-                Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(DiveColor.accent)
-                Spacer()
-                Button("Refresh") { state.refreshQuota() }.disabled(state.checking)
-                Button("Sign out") { state.signOut() }
-            }
-            status(state.checking ? "Checking limits…" : state.quota?.summaryLine ?? "Checking limits…")
-        } else {
-            HStack {
-                Button(state.connecting ? "Cancel sign-in" : "Sign in with Bambooed") {
-                    if state.connecting { state.cancelSignIn() } else { state.signIn() }
-                }.buttonStyle(DiveButton(kind: .primary))
-                if state.connecting {
-                    Text("Continue in your browser…").foregroundStyle(DiveColor.secondary)
-                } else if !state.settingsError.isEmpty {
-                    status("")
-                }
-            }
-            HStack {
-                SecureField("Or paste API key", text: $state.apiKey).modifier(SettingField())
-                    .onSubmit { state.saveKey(state.apiKey) }
-                Button("Save") { state.saveKey(state.apiKey) }.disabled(state.apiKey.isEmpty)
-            }.disabled(state.connecting)
-        }
-        Text("Included limits: Plus 1,800/mo · Pro 6,000/mo · Studio 18,000/mo · API $0.015/step")
-            .font(.system(size: 12.5)).foregroundStyle(DiveColor.secondary)
-    }
-}
-
-// MARK: - Dictation models
-
-@MainActor
-final class DictationModels: ObservableObject {
-    enum Availability: Equatable { case unknown, missing, downloading(Double), downloaded }
-
-    @Published private(set) var selected: DictationModel
-    @Published private(set) var custom: [DictationModel]
-    @Published private(set) var availability: [String: Availability] = [:]
-    @Published private(set) var issue = ""
-    var onSelect: () -> Void = {}
-    private let defaults: UserDefaults
-    private let transcriber: SpeechTranscribing
-    private var refreshing = false
-
-    init(defaults: UserDefaults = .standard, transcriber: SpeechTranscribing? = nil,
-         availability: [String: Availability] = [:]) {
-        self.defaults = defaults
-        self.transcriber = transcriber ?? TranscriberClient.shared
-        self.availability = availability
-        let current = DictationPreferences.selected(defaults)
-        var saved = DictationPreferences.customModels(defaults)
-        if current.custom && !saved.contains(current) { saved.append(current) }
-        selected = current
-        custom = saved
-    }
-
-    /// Helper models first, then custom Whisper names, then Apple.
-    var models: [DictationModel] {
-        DictationModel.catalog.filter { $0.engine != .apple } + custom + DictationModel.catalog.filter { $0.engine == .apple }
-    }
-
-    func state(_ model: DictationModel) -> Availability { availability[model.id] ?? .unknown }
-
-    func select(_ model: DictationModel) {
-        guard model != selected else { return }
-        selected = model
-        DictationPreferences.select(model, defaults)
-        onSelect()
-    }
-
-    @discardableResult func addCustom(_ name: String) -> Bool {
-        guard let model = DictationModel.custom(name) else {
-            issue = "Use a WhisperKit model folder name: letters, numbers, dots, dashes and underscores."
-            return false
-        }
-        issue = ""
-        if model.custom && !custom.contains(model) {
-            custom.append(model)
-            DictationPreferences.setCustomModels(custom, defaults)
-        }
-        select(model)
-        return true
-    }
-
-    func remove(_ model: DictationModel) {
-        custom.removeAll { $0 == model }
-        DictationPreferences.setCustomModels(custom, defaults)
-        if selected == model { select(.standard) }
-    }
-
-    func refresh() {
-        guard !refreshing else { return }
-        refreshing = true
-        Task {
-            defer { refreshing = false }
-            for model in models where model.engine != .apple {
-                if case .downloading = state(model) { continue }
-                do {
-                    let status = try await transcriber.status(model)
-                    if case .downloading = state(model) { continue }
-                    availability[model.id] = status.downloaded ? .downloaded : .missing
-                } catch {
-                    issue = error.localizedDescription
-                    return
-                }
-            }
-        }
-    }
-
-    func download(_ model: DictationModel) {
-        if case .downloading = state(model) { return }
-        issue = ""
-        availability[model.id] = .downloading(0)
-        Task {
-            do {
-                try await transcriber.download(model) { value in
-                    self.availability[model.id] = .downloading(value)
-                }
-                availability[model.id] = .downloaded
-            } catch {
-                availability[model.id] = .missing
-                issue = error.localizedDescription
-            }
-        }
-    }
-
-    func delete(_ model: DictationModel) {
-        issue = ""
-        Task {
-            do {
-                try await transcriber.delete(model)
-                availability[model.id] = .missing
-            } catch { issue = error.localizedDescription }
-        }
-    }
-}
-
-private struct RecommendedTag: View {
-    var body: some View {
-        Text("Recommended").font(.system(size: 10, weight: .bold))
-            .foregroundStyle(DiveColor.surface)
-            .padding(.horizontal, 6).padding(.vertical, 1)
-            .background(DiveColor.accent, in: Capsule())
-            .fixedSize()
-    }
-}
-
-/// Hex-style picker: pick, download and delete on-device speech models.
-struct DictationSettings: View {
-    @ObservedObject var store: DictationModels
-    @State private var customName = ""
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Dictation").font(.system(size: 13, weight: .semibold)).foregroundStyle(DiveColor.ink)
-                Text("· Speech to text runs on this Mac").foregroundStyle(DiveColor.secondary)
-            }
-            VStack(spacing: 6) {
-                ForEach(store.models) { row($0) }
-            }
-            HStack(spacing: 8) {
-                TextField("Custom Whisper model, e.g. openai_whisper-medium", text: $customName)
-                    .font(.system(size: 13, design: .monospaced)).modifier(SettingField())
-                    .onSubmit(add)
-                Button("Add", action: add)
-                    .disabled(customName.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .help("Add a model folder from argmaxinc/whisperkit-coreml")
-            }
-            if !store.issue.isEmpty {
-                Label { Text(verbatim: store.issue).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-                    icon: { Image(systemName: "exclamationmark.triangle") }
-                    .font(.system(size: 12)).foregroundStyle(DiveColor.issue)
-            }
-        }
-        .accessibilityElement(children: .contain).accessibilityLabel("Dictation model")
-        .onAppear { store.refresh() }
-    }
-
-    private func add() {
-        if store.addCustom(customName) {
-            customName = ""
-            store.refresh()
-        }
-    }
-
-    private func row(_ model: DictationModel) -> some View {
-        let selected = model == store.selected
-        let outline = contrast == .increased ? DiveColor.secondary : DiveColor.line
-        return HStack(spacing: 10) {
-            Button { store.select(model) } label: {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(selected ? DiveColor.accent : DiveColor.secondary).padding(.top, 1)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(verbatim: model.name).foregroundStyle(DiveColor.ink).truncationMode(.middle)
-                            if model.recommended { RecommendedTag() }
-                        }
-                        Text(verbatim: "\(model.size) · \(model.languages)")
-                            .font(.system(size: 12)).foregroundStyle(DiveColor.secondary)
-                        Text(verbatim: model.blurb).font(.system(size: 12)).foregroundStyle(DiveColor.secondary)
-                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(DiveButton(kind: .plain))
-            .accessibilityLabel(model.recommended ? "\(model.name), recommended" : model.name)
-            .accessibilityValue("\(model.size), \(model.languages). \(model.blurb)")
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .help(model.id)
-            trailing(model)
-        }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .modifier(DiveGlass(shape: RoundedRectangle(cornerRadius: 10),
-                            tint: selected ? DiveColor.glassTint : nil, fallback: DiveColor.raised))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selected ? DiveColor.accent : outline))
-    }
-
-    @ViewBuilder private func trailing(_ model: DictationModel) -> some View {
-        HStack(spacing: 6) {
-            switch (model.engine, store.state(model)) {
-            case (.apple, _):
-                Text("Built in").font(.system(size: 12)).foregroundStyle(DiveColor.secondary)
-            case let (_, .downloading(progress)):
-                ProgressView(value: progress).progressViewStyle(.linear).tint(DiveColor.accent).frame(width: 72)
-                    .accessibilityLabel("Downloading \(model.name)")
-                    .accessibilityValue("\(Int(progress * 100)) percent")
-                Text(verbatim: "\(Int(progress * 100))%").font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(DiveColor.secondary).frame(width: 34, alignment: .trailing)
-            case (_, .downloaded):
-                Button("Delete") { store.delete(model) }.controlSize(.small)
-                    .accessibilityLabel("Delete \(model.name)").help("Remove the downloaded files")
-            case (_, .missing), (_, .unknown):
-                Button("Download") { store.download(model) }.controlSize(.small)
-                    .accessibilityLabel("Download \(model.name)").help("Download \(model.size)")
-            }
-            if model.custom {
-                Button { store.remove(model) } label: {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
-                }
-                .buttonStyle(DiveButton(kind: .compact))
-                .accessibilityLabel("Remove \(model.name)").help("Remove from the list")
-            }
-        }
-    }
-}
 
 // MARK: - Floating composer
 
@@ -1384,8 +1208,20 @@ struct DivePanel: View {
     private var sheet: some View {
         let edge: UnitPoint = state.sheetBelow ? .topLeading : .bottomLeading
         return Group {
-            if state.showSettings {
-                ProviderSettings(state: state)
+            if state.showingControls {
+                ScrollView {
+                    RunControls(state: state.visionState, allowsSteering: state.allowsSteering, inPanel: true,
+                                pause: state.pause, stop: state.close) { note in
+                        if state.visionState == .running {
+                            if let note { state.steer(note) }
+                        } else { state.resume(note) }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { state.measureReply($0) }
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            } else if state.showSettings {
+                PanelSettings(state: state)
             } else {
                 Reply(state: state)
             }
@@ -1406,7 +1242,19 @@ struct DivePanel: View {
                 .frame(width: width, height: 40, alignment: .leading)
                 .background(alignment: below ? .topLeading : .bottomLeading) {
                     ZStack {
-                        if state.showSettings || state.expanded {
+                        if state.showingSetup {
+                            OnboardingCard(state: state.setup,
+                                           starterSteps: state.settings.mode == .bambooed ? state.quota?.starterStepsRemaining : nil,
+                                           connect: { state.openSetupProvider(connect: true) },
+                                           chooseProvider: { state.openSetupProvider(connect: false) },
+                                           tryPrompt: { state.input = $0; state.submit() })
+                                .frame(width: width, alignment: .leading)
+                                .opacity(state.presented ? 1 : 0)
+                        } else if state.showingSuggestions {
+                            SuggestionRow(chips: state.suggestions, choose: state.choose)
+                                .frame(width: width, height: height, alignment: .leading)
+                                .opacity(state.presented ? 1 : 0)
+                        } else if state.showSettings || state.expanded {
                             sheet.frame(width: min(width, state.width - 48), height: height)
                         }
                     }

@@ -131,6 +131,17 @@ private struct LocalModelManagerTests {
             passed("install failure and cancel")
         }
 
+        do {
+            let rig = Rig()
+            rig.healthy = true
+            rig.manager.url = "https://example.com"
+            do { try await rig.manager.ensureReady(); preconditionFailure() } catch VisionFailure.notConfigured {}
+            rig.manager.start()
+            await rig.settle()
+            precondition(!rig.manager.external && rig.children.isEmpty)
+            passed("reject remote Local URLs before a health request")
+        }
+
         // External server: used, not owned
         do {
             let rig = Rig()

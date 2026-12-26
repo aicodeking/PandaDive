@@ -15,7 +15,7 @@ enum VisionProviderMode: String, Codable, CaseIterable, Sendable {
     /// One line on what each provider brings; shown in the picker, Settings and README.
     var benefit: String {
         switch self {
-        case .bambooed: "Fastest and smartest: web search, memory, drag and system tools. No setup."
+        case .bambooed: "Web search, system tools and screen actions."
         case .local: "Private and offline. Free, 4 GB download, slower."
         case .harness: "Use your Claude Code, Codex or Gemini subscription."
         }
@@ -50,12 +50,25 @@ enum HarnessKind: String, Codable, CaseIterable, Sendable {
     }
 }
 
+enum BambooedEngine: String, Codable, CaseIterable, Sendable {
+    case standard, superFast
+
+    var title: String { self == .standard ? "Standard" : "Super Fast" }
+    var wireMode: String { self == .standard ? "standard" : "fast" }
+    var benefit: String {
+        self == .standard ? "Smartest · web search, memory & system tools"
+            : "Live H100 streaming · instant actions & low latency"
+    }
+}
+
 struct VisionSettings: Equatable, Codable, Sendable {
     static let defaultLocalURL = "http://127.0.0.1:8788"
     static let defaultBambooedURL = "https://bambooed.ai"
     private static let settingsKey = "app.pandadive.visionSettings.v1"
 
     var mode: VisionProviderMode = .bambooed
+    var bambooedEngine: BambooedEngine = .standard
+    var superFast: Bool { false }
     var localURL = defaultLocalURL
     var bambooedURL = defaultBambooedURL
     var harnessKind: HarnessKind = .dsh
@@ -79,6 +92,8 @@ extension VisionSettings {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         mode = try fields.decode(VisionProviderMode.self, forKey: .mode)
+        // The streaming engine is retired. Keep the rest of an existing profile intact.
+        bambooedEngine = .standard
         localURL = try fields.decode(String.self, forKey: .localURL)
         bambooedURL = try fields.decode(String.self, forKey: .bambooedURL)
         harnessKind = try fields.decodeIfPresent(HarnessKind.self, forKey: .harnessKind) ?? .dsh
@@ -160,6 +175,20 @@ final class MemorySecretStore: SecretStore, @unchecked Sendable {
 }
 
 struct VisionQuota: Equatable, Codable, Sendable {
+    struct FastQuota: Equatable, Codable, Sendable {
+        var available, metered: Bool?
+        var monthlyLimit, monthlyUsed, monthlyRemaining, rpmLimit, maxStepsPerTask: Int?
+        var pricePerStepUSD: Double?
+        var gpuCapReached: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case available, metered
+            case monthlyLimit = "monthly_limit", monthlyUsed = "monthly_used", monthlyRemaining = "monthly_remaining"
+            case rpmLimit = "rpm_limit", maxStepsPerTask = "max_steps_per_task"
+            case pricePerStepUSD = "price_per_step_usd", gpuCapReached = "gpu_cap_reached"
+        }
+    }
+
     let plan: String
     let monthlyLimit, monthlyUsed, monthlyRemaining: Int
     // Server mirrors monthly values here for old clients; daily caps are gone.
@@ -167,12 +196,24 @@ struct VisionQuota: Equatable, Codable, Sendable {
     var metered = false
     var creditsUSD = 0.0
     var gpuCapReached = false
+    var fast: FastQuota?
+    var starterStepsRemaining: Int?
 
     enum CodingKeys: String, CodingKey {
-        case plan, metered
+        case plan, metered, fast
+        case starterStepsRemaining = "starter_steps_remaining"
         case monthlyLimit = "monthly_limit", monthlyUsed = "monthly_used", monthlyRemaining = "monthly_remaining"
         case dailyLimit = "daily_limit", dailyUsed = "daily_used", dailyRemaining = "daily_remaining"
         case creditsUSD = "credits_usd", gpuCapReached = "gpu_cap_reached"
+    }
+
+    func summaryLine(for engine: BambooedEngine) -> String {
+        guard engine == .superFast else { return summaryLine }
+        if fast?.gpuCapReached ?? gpuCapReached { return "\(plan) · Monthly GPU limit reached" }
+        if fast?.metered ?? metered { return "\(plan) · \(String(format: "$%.2f", creditsUSD)) in credits" }
+        if fast?.available == false { return "\(plan) · Super Fast unavailable" }
+        guard let left = fast?.monthlyRemaining else { return "\(plan) · Super Fast limits unavailable" }
+        return "\(plan) · \(left.formatted(.number.locale(Locale(identifier: "en_US")))) Super Fast steps left this month"
     }
 
     var summaryLine: String {
@@ -185,6 +226,8 @@ struct VisionQuota: Equatable, Codable, Sendable {
 extension VisionQuota {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        starterStepsRemaining = try fields.decodeIfPresent(Int.self, forKey: .starterStepsRemaining)
+        fast = try fields.decodeIfPresent(FastQuota.self, forKey: .fast)
         plan = try fields.decode(String.self, forKey: .plan)
         monthlyLimit = try fields.decode(Int.self, forKey: .monthlyLimit)
         monthlyUsed = try fields.decode(Int.self, forKey: .monthlyUsed)
@@ -228,6 +271,8 @@ enum VisionAction: Equatable, Sendable {
     case done(success: Bool, text: String)
     /// A Bambooed system tool (shell, read_file, ...); runs through SystemTools, never the ScreenDriver.
     case tool(SystemToolCall)
+    /// Canonical JSON keeps heterogeneous arguments Sendable and comparable for loop detection.
+    case appTool(name: String, arguments: Data)
 
     // Keep typed contents and URL paths and queries out of step history.
     var historyLabel: String {
@@ -249,6 +294,7 @@ enum VisionAction: Equatable, Sendable {
         case let .wait(seconds): "Wait \(seconds)s"
         case .answer: "Answer"
         case let .done(success, _): success ? "Done" : "Stopped"
+        case let .appTool(name, _): "App tool: \(name)"
         case let .tool(call): "\(call.kind): \(call.summary)"
         }
     }
@@ -262,6 +308,13 @@ enum VisionURLValidator {
     static func validateServerURL(_ raw: String, allowLoopbackHTTP: Bool) -> URL? {
         guard let url = validated(raw, allowLoopbackHTTP: allowLoopbackHTTP),
               url.query == nil, url.fragment == nil else { return nil }
+        return url
+    }
+
+    static func localServerURL(_ raw: String) -> URL? {
+        guard let url = validateServerURL(raw, allowLoopbackHTTP: true),
+              let host = url.host(percentEncoded: true)?.lowercased(),
+              ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host) else { return nil }
         return url
     }
 
@@ -347,6 +400,8 @@ struct VisionObservation: Equatable, Sendable {
     let screenWidth, screenHeight: Int
     let displayOriginX, displayOriginY: Double
     let activeApp, windowTitle: String
+    // Screen dimensions are in points. PDV3 headers describe the encoded pixels.
+    var jpegWidth, jpegHeight: Int?
 }
 
 extension SystemToolCall {
@@ -370,17 +425,48 @@ struct VisionToolOutput: Equatable, Sendable {
     static let cap = 8000
     let kind: String
     let result: SystemToolResult
+    var name: String? = nil // only for app_tool
+}
+
+/// Only executable actions can enter a ScreenDriver batch. A request for the user
+/// owns the whole step, even if the server also returns a batch.
+enum VisionDirective: Equatable, Sendable {
+    case action(VisionAction)
+    case askUser(question: String, options: [String])
+    case handOff(reason: String, message: String)
+
+    var action: VisionAction? {
+        if case .action(let value) = self { return value }
+        return nil
+    }
+}
+
+enum VisionNotes {
+    static func bounded(_ notes: [String]) -> [String] {
+        let cleaned = notes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return cleaned.filter { !$0.isEmpty }.suffix(5).map { note in
+            // Match Bambooed's code-point limit, including non-BMP characters.
+            String(note.unicodeScalars.prefix(500))
+        }
+    }
 }
 
 struct VisionStepResult: Equatable, Sendable {
     let model: String
     let thought: String
-    let action: VisionAction
+    let directive: VisionDirective
+    var action: VisionAction? { directive.action }
     var quota: VisionQuota? = nil
     /// Optional batch (1-3 actions, run in order); nil means run `action` alone.
     var actions: [VisionAction]? = nil
 
     static let maxActions = 3
+}
+
+extension VisionStepResult {
+    init(model: String, thought: String, action: VisionAction, quota: VisionQuota? = nil, actions: [VisionAction]? = nil) {
+        self.init(model: model, thought: thought, directive: .action(action), quota: quota, actions: actions)
+    }
 }
 
 enum VisionFailure: LocalizedError, Equatable {
@@ -405,22 +491,41 @@ enum VisionFailure: LocalizedError, Equatable {
 }
 
 @MainActor protocol VisionClient: AnyObject {
+    var fastStepMode: Bool { get }
+    var taskLimit: Int { get }
+    func beginRun(goal: String) async
+    func pushLiveFrame(_ jpeg: Data, width: Int, height: Int) async
+    func endRun() async
     func step(goal: String, latest: VisionObservation, priorJPEG: Data?,
               history: [String], stepNumber: Int) async throws -> VisionStepResult
-    /// Same, plus the previous tool action's result. Clients without tools ignore it.
+    /// Bambooed also receives the previous tool result and instructions entered mid-run.
     func step(goal: String, latest: VisionObservation, priorJPEG: Data?, history: [String],
-              stepNumber: Int, toolOutput: VisionToolOutput?) async throws -> VisionStepResult
+              stepNumber: Int, toolOutput: VisionToolOutput?, userNotes: [String]) async throws -> VisionStepResult
     /// Opens the connection ahead of the first step. Must never throw or block the task.
     func warmUp() async
 }
 
 extension VisionClient {
+    var fastStepMode: Bool { false }
+    var taskLimit: Int { fastStepMode ? 100 : 75 }
+    func beginRun(goal: String) async {}
+    func pushLiveFrame(_ jpeg: Data, width: Int, height: Int) async {}
+    func endRun() async {}
     func warmUp() async {}
 
     func step(goal: String, latest: VisionObservation, priorJPEG: Data?, history: [String],
-              stepNumber: Int, toolOutput: VisionToolOutput?) async throws -> VisionStepResult {
+              stepNumber: Int, toolOutput: VisionToolOutput?, userNotes: [String]) async throws -> VisionStepResult {
         try await step(goal: goal, latest: latest, priorJPEG: priorJPEG, history: history, stepNumber: stepNumber)
     }
+}
+
+// Carry a run's tap through capture decorators (including RecordingDriver).
+@MainActor final class LiveFrameTap {
+    typealias Handler = @Sendable (Data, Int, Int) -> Void
+    @TaskLocal static var current: LiveFrameTap?
+    let forward: Handler
+    var detach: () -> Void = {}
+    init(_ forward: @escaping Handler) { self.forward = forward }
 }
 
 @MainActor protocol ScreenDriver: AnyObject {

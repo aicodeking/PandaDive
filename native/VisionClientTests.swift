@@ -8,6 +8,23 @@ private func envelope(_ action: String, quota: String = "null") -> String {
     #"{"model":"pandadive-v1","thought":"next","action":\#(action),"quota":\#(quota)}"#
 }
 
+@MainActor private final class SocketFixture: WebSocketTransport {
+    var replies: [String]
+    var sent: [URLSessionWebSocketTask.Message] = []
+    var closed = false
+    init(_ replies: [String]) { self.replies = replies }
+    func open(_ request: URLRequest) throws {
+        precondition(request.url?.absoluteString == "wss://bambooed.ai/v1/pandadive/stream")
+        precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-key")
+    }
+    func send(_ message: URLSessionWebSocketTask.Message) async throws { sent.append(message) }
+    func receive() async throws -> Data {
+        guard !replies.isEmpty else { throw URLError(.networkConnectionLost) }
+        return Data(replies.removeFirst().utf8)
+    }
+    func close() { closed = true }
+}
+
 @main
 @MainActor
 private struct VisionClientTests {
@@ -18,12 +35,16 @@ private struct VisionClientTests {
         try await localActions()
         try await invalidActions()
         try await bambooed()
+        try await handoff()
+        try await streaming()
         try await batching()
         try await tools()
+        try await appTools()
         try await healthAndErrors()
         try await callback()
         try await cancellation()
         try fileSecrets()
+        passed += try await ProgramClientTests.run()
         print("VisionClientTests: \(passed) passed, 0 failed, 0 skipped, 0 filtered")
     }
 
@@ -32,18 +53,26 @@ private struct VisionClientTests {
         precondition(VisionProviderMode.allCases.first == .bambooed)
         let saved = #"{"mode":"local","localURL":"http://127.0.0.1:8788","bambooedURL":"https://bambooed.ai"}"#
         let decoded = try JSONDecoder().decode(VisionSettings.self, from: Data(saved.utf8))
-        precondition(decoded.mode == .local)
+        precondition(decoded.mode == .local && decoded.bambooedEngine == .standard)
+        let fast = VisionSettings(bambooedEngine: .superFast, harnessKind: .codex, harnessModel: "saved")
+        let roundTrip = try JSONDecoder().decode(VisionSettings.self, from: JSONEncoder().encode(fast))
+        precondition(!fast.superFast && !roundTrip.superFast)
+        precondition(roundTrip == VisionSettings(bambooedEngine: .standard, harnessKind: .codex, harnessModel: "saved"))
         let suite = "VisionClientTests.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         precondition(VisionSettings.load(from: defaults).mode == .bambooed)
+        fast.save(to: defaults)
+        precondition(VisionSettings.load(from: defaults) == roundTrip)
+        passed += 1
+        print("PASS saved Super Fast profiles migrate to Standard and retain other settings")
         VisionSettings(mode: .local).save(to: defaults)
         precondition(VisionSettings.load(from: defaults).mode == .local)
         passed += 4
         print("PASS fresh installs default to Bambooed; saved Local stays Local")
     }
 
-    static func step(_ client: HTTPVisionClient, prior: Data? = nil) async throws -> VisionStepResult {
+    static func step(_ client: any VisionClient, prior: Data? = nil) async throws -> VisionStepResult {
         let latest = VisionObservation(imageJPEG: Data([255, 1]), thumbnailJPEG: Data([2]),
                                        screenWidth: 1920, screenHeight: 1080, displayOriginX: -100, displayOriginY: 0,
                                        activeApp: "Safari", windowTitle: "Flights")
@@ -187,17 +216,155 @@ private struct VisionClientTests {
         print("PASS \(invalid.count) malformed or unsafe responses rejected")
     }
 
+    static func handoff() async throws {
+        let before = passed
+        let secrets = MemorySecretStore()
+        try secrets.write("test-key", account: HTTPVisionClient.bambooedKeyAccount)
+        let latest = VisionObservation(imageJPEG: Data([1]), thumbnailJPEG: Data(), screenWidth: 10, screenHeight: 10,
+                                       displayOriginX: 0, displayOriginY: 0, activeApp: "", windowTitle: "")
+        let long = String(repeating: "x", count: 499)
+        func send(_ wire: String, mode: VisionProviderMode = .bambooed) async throws -> VisionStepResult {
+            let client = HTTPVisionClient(settings: VisionSettings(mode: mode), secrets: secrets) { request in
+                let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+                if mode == .bambooed {
+                    precondition(body["handoff"] as? Bool == true)
+                    precondition(body["user_notes"] as? [String] == ["two", "3", "4", "5", long + "🐼"])
+                } else {
+                    precondition(body["handoff"] == nil && body["user_notes"] == nil)
+                }
+                return response(request, envelope(wire))
+            }
+            return try await client.step(goal: "g", latest: latest, priorJPEG: nil, history: [], stepNumber: 1,
+                                         toolOutput: nil, userNotes: ["one", " two ", "3", "4", "5", " ", long + "🐼!"])
+        }
+
+        let question = #"{"kind":"ask_user","question":"Where?","options":["Here","There"]}"#
+        let handoff = #"{"kind":"hand_off","reason":"two_factor","message":"Enter your code in Safari."}"#
+        let answer = #"{"kind":"answer","text":"OK"}"#
+        let ask = try await send(question)
+        precondition(ask.directive == .askUser(question: "Where?", options: ["Here", "There"]) && ask.action == nil)
+        let pause = try await send(handoff)
+        precondition(pause.directive == .handOff(reason: "two_factor", message: "Enter your code in Safari."))
+        passed += 2
+        let mixed = try HTTPVisionClient.decodeStep(Data(
+            #"{"model":"m","thought":"","action":\#(answer),"actions":[\#(answer),\#(question)]}"#.utf8),
+            allowHandoff: true)
+        precondition(mixed.directive == ask.directive && mixed.actions == nil)
+        passed += 1
+        for mode in VisionProviderMode.allCases {
+            let legacy = try await send(answer, mode: mode)
+            precondition(legacy.action == .answer("OK"))
+            passed += 1
+        }
+        let unicode = String(repeating: "🐼", count: 300)
+        let open = try await send(#"{"kind":"ask_user","question":"\#(unicode)","options":[]}"#)
+        precondition(open.directive == .askUser(question: unicode, options: []))
+        passed += 1
+        for invalid in [#"{"kind":"ask_user","question":" ","options":[]}"#,
+                        #"{"kind":"ask_user","question":"?"}"#,
+                        #"{"kind":"ask_user","question":"\#(long)","options":[]}"#,
+                        #"{"kind":"ask_user","question":"?","options":["a","b","c","d","e"]}"#,
+                        #"{"kind":"ask_user","question":"?","options":["\#(long)"]}"#,
+                        #"{"kind":"hand_off","reason":"unknown","message":"test"}"#,
+                        #"{"kind":"hand_off","reason":"login","message":"\#(long)"}"#] {
+            do { _ = try await send(invalid); fatalError("Invalid user prompt accepted") }
+            catch VisionFailure.message { passed += 1 }
+        }
+        do { _ = try await send(question, mode: .local); fatalError("Local prompt accepted") }
+        catch VisionFailure.message { passed += 1 }
+        print("PASS \(passed - before) handoff actions, note limits, mode isolation and legacy replies")
+    }
+
+    static func streaming() async throws {
+        let settings = VisionSettings(bambooedEngine: .superFast)
+        let secrets = MemorySecretStore()
+        try secrets.write("test-key", account: HTTPVisionClient.bambooedKeyAccount)
+        let http = HTTPVisionClient(settings: settings, secrets: secrets) { request in
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            precondition(body["mode"] == nil && body["session_id"] == nil)
+            precondition(body["handoff"] as? Bool == true && body["tools"] as? Bool == true)
+            return response(request, envelope(#"{"kind":"answer","text":"fallback"}"#))
+        }
+        let ack = #"{"type":"goal_ack","id":1}"#
+        let quota = """
+        {"plan":"pro","monthly_limit":6000,"monthly_used":0,"monthly_remaining":6000,
+        "fast":{"available":true,"metered":false,"monthly_limit":10000,"monthly_used":0,
+        "monthly_remaining":10000,"rpm_limit":60,"max_steps_per_task":120,"price_per_step_usd":0.008,"gpu_cap_reached":false}}
+        """
+        let reply = #"{"type":"step","id":2,"thought":"ok","action":{"kind":"answer","text":"live"},"quota":\#(quota)}"#
+        let ws = SocketFixture([ack, #"{"type":"telemetry"}"#, #"{"type":"step","id":99}"#, reply])
+        let client = StreamVisionClient(settings: settings, secrets: secrets, httpFallback: http, transport: ws)
+        let goal = "Look up a flight"
+        await client.beginRun(goal: goal)
+        await client.pushLiveFrame(Data([255, 1]), width: 1920, height: 1080)
+        let result = try await step(client)
+        precondition(result.action == .answer("live") && result.thought == "ok")
+        precondition(result.quota?.summaryLine(for: .superFast) == "pro · 10,000 Super Fast steps left this month")
+        precondition(result.quota?.fast?.maxStepsPerTask == 120 && result.quota?.fast?.pricePerStepUSD == 0.008)
+        precondition(result.quota?.fast?.rpmLimit == 60 && result.quota?.fast?.monthlyLimit == 10000)
+        guard ws.sent.count == 3, case .string(let start) = ws.sent[0], case .data(let packet) = ws.sent[1],
+              case .string(let request) = ws.sent[2] else { fatalError("Expected one frame between RPCs") }
+        let begin = try JSONSerialization.jsonObject(with: Data(start.utf8)) as! [String: Any]
+        let rpc = try JSONSerialization.jsonObject(with: Data(request.utf8)) as! [String: Any]
+        precondition(begin["type"] as? String == "set_goal" && begin["goal"] as? String == goal && begin["id"] as? Int == 1)
+        precondition(rpc["type"] as? String == "step_now" && rpc["active_app"] as? String == "Safari")
+        precondition(rpc["window_title"] as? String == "Flights" && rpc["id"] as? Int == 2)
+        func header(_ packet: Data, _ magic: String, _ payload: Data) throws -> [String: Any] {
+            precondition(packet.prefix(4) == Data(magic.utf8))
+            let end = 8 + packet[4..<8].reduce(0) { $0 * 256 + Int($1) }
+            precondition(packet.dropFirst(end) == payload)
+            return try JSONSerialization.jsonObject(with: packet[8..<end]) as! [String: Any]
+        }
+        let video = try header(packet, "PDV3", Data([255, 1]))
+        precondition(video["codec"] as? String == "jpeg" && video["frame_id"] as? Int == 1 && video["t_ms"] is Int)
+        precondition(video["w"] as? Int == 1920 && video["h"] as? Int == 1080)
+        let pcm = Data([1, 0, 255, 255])
+        let audio = try header(StreamPacket.audio(pcm), "PDA3", pcm)
+        precondition(audio["final"] as? Bool == false)
+        precondition(audio["rate"] as? Int == 16000 && audio["channels"] as? Int == 1)
+        precondition(audio["format"] as? String == "s16le" && audio["samples"] as? Int == 2)
+        // Drop during a step, then stay on HTTP for the remainder of the run.
+        let retry = try await step(client)
+        precondition(retry.action == .answer("fallback") && ws.closed)
+        _ = try await step(client)
+        await client.endRun()
+        let offline = StreamVisionClient(settings: settings, secrets: secrets, httpFallback: http)
+        await offline.beginRun(goal: goal)
+        _ = try await step(offline)
+        await offline.endRun()
+        let failedOpen = SocketFixture([])
+        let unavailable = StreamVisionClient(settings: settings, secrets: secrets, httpFallback: http, transport: failedOpen)
+        await unavailable.beginRun(goal: goal)
+        let recovered = try await step(unavailable)
+        precondition(failedOpen.closed && recovered.action == .answer("fallback"))
+        await unavailable.endRun()
+        let cases: [(String, VisionFailure)] = [
+            (#""status":429"#, .quotaExceeded("stop")), (#""status":402"#, .paymentRequired("stop")),
+            (#""code":"auth_required""#, .authRequired("stop"))]
+        for (field, expected) in cases {
+            let socket = SocketFixture([ack, #"{"type":"error","id":2,"message":"stop",\#(field)}"#])
+            let denied = StreamVisionClient(settings: settings, secrets: secrets, httpFallback: http, transport: socket)
+            await denied.beginRun(goal: goal)
+            do { _ = try await step(denied); fatalError("Denied step accepted") }
+            catch let failure as VisionFailure { precondition(failure == expected) }
+            await denied.endRun()
+            precondition(socket.closed)
+        }
+        passed += 1
+        print("PASS legacy stream packets, quota, RPC matching, denial and standard HTTP fallback")
+    }
+
     static func bambooed() async throws {
         let before = passed
         let settings = VisionSettings(mode: .bambooed)
         let secrets = MemorySecretStore()
         let quota = """
         {"plan":"pro","monthly_limit":2000,"monthly_used":150,"monthly_remaining":1850,
-         "daily_limit":200,"daily_used":9,"daily_remaining":191,"metered":true,"credits_usd":2.5,"gpu_cap_reached":true}
+         "starter_steps_remaining":12,"daily_limit":200,"daily_used":9,"daily_remaining":191,"metered":true,"credits_usd":2.5,"gpu_cap_reached":true}
         """
         let expected = VisionQuota(plan: "pro", monthlyLimit: 2000, monthlyUsed: 150, monthlyRemaining: 1850,
                                    dailyLimit: 200, dailyUsed: 9, dailyRemaining: 191,
-                                   metered: true, creditsUSD: 2.5, gpuCapReached: true)
+                                   metered: true, creditsUSD: 2.5, gpuCapReached: true, starterStepsRemaining: 12)
         let client = HTTPVisionClient(settings: settings, secrets: secrets) { request in
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-key")
             if request.url?.absoluteString == "https://bambooed.ai/v1/pandadive/quota" {
@@ -207,7 +374,7 @@ private struct VisionClientTests {
             precondition(request.url?.absoluteString == "https://bambooed.ai/v1/pandadive/step")
             precondition(request.httpMethod == "POST")
             let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
-            precondition(body["prior_image_b64"] == nil)
+            precondition(body["prior_image_b64"] == nil && body["mode"] == nil && body["session_id"] == nil)
             return response(request, envelope(#"{"kind":"answer","text":"OK"}"#, quota: quota))
         }
         for key in [nil, "", " ", "bad\r\nkey"] {
@@ -230,7 +397,7 @@ private struct VisionClientTests {
         let noDaily = try JSONDecoder().decode(VisionQuota.self, from: Data("""
         {"plan":"pro","monthly_limit":2000,"monthly_used":150,"monthly_remaining":1850}
         """.utf8))
-        precondition(noDaily.dailyRemaining == nil && noDaily.monthlyRemaining == 1850)
+        precondition(noDaily.starterStepsRemaining == nil && noDaily.fast == nil && noDaily.dailyRemaining == nil && noDaily.monthlyRemaining == 1850)
         precondition(noDaily.summaryLine == "pro · 1850 steps left this month")
         precondition(!noDaily.summaryLine.contains("today"))
         passed += 1
@@ -296,6 +463,17 @@ private struct VisionClientTests {
             precondition(result.actions == nil && result.action == .leftClick(x: 0.5, y: 0.25), actions)
             passed += 1
         }
+        for prompt in [#"{"kind":"ask_user","question":"Which?","options":[]}"#,
+                       #"{"kind":"hand_off","reason":"payment","message":"Take over"}"#,
+                       #"{"kind":"ask_user"}"#, #"{"kind":"hand_off"}"#] {
+            for actions in ["[\(click),\(type),\(click),\(prompt)]", "[null,\(prompt)]",
+                            "[\(prompt),{}]", prompt] {
+                do {
+                    _ = try await step(client(head + #","actions":\#(actions)}"#))
+                    fatalError("Unsafe fallback to click for \(actions)")
+                } catch is VisionFailure { passed += 1 }
+            }
+        }
         // An invalid single action still fails even if the batch is valid.
         do {
             _ = try await step(client(#"{"model":"m","thought":"t","action":{"kind":"x"},"actions":[\#(click)]}"#))
@@ -330,6 +508,62 @@ private struct VisionClientTests {
         print("PASS \(passed - before) batch decoding, max_actions opt-in and warm-up")
     }
 
+    static func appTools() async throws {
+        let before = passed
+        let secrets = MemorySecretStore()
+        try secrets.write("test-key", account: HTTPVisionClient.bambooedKeyAccount)
+        let offer = ["name": "mail_search", "summary": "Find email", "args": "query"]
+        let wire = #"{"kind":"app_tool","name":"mail_search","arguments":{"query":"invoice"}}"#
+        let click = #"{"kind":"click","x":0.5,"y":0.5}"#
+        for mode in [VisionProviderMode.bambooed, .local] {
+            let client = HTTPVisionClient(settings: VisionSettings(mode: mode), secrets: secrets) { request in
+                // Foundation does not guarantee object key order. Compare every byte after sorting keys.
+                var expected: [String: Any] = [
+                    "goal": "Look up a flight", "image_b64": "/wE=", "history": (4...15).map(String.init),
+                    "step": 16, "screen": ["width": 1920, "height": 1080],
+                    "active_app": "Safari", "window_title": "Flights"
+                ]
+                if mode == .bambooed {
+                    expected.merge(["handoff": true, "user_notes": [String](), "max_actions": 3,
+                                    "tools": true, "actions_v2": true]) { _, new in new }
+                }
+                let body = try JSONSerialization.jsonObject(with: request.httpBody!)
+                let bytes = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
+                let legacy = try JSONSerialization.data(withJSONObject: expected, options: .sortedKeys)
+                precondition(bytes == legacy)
+                return response(request, envelope(wire))
+            }
+            if mode == .local { client.appTools = [offer] }
+            do { _ = try await step(client); fatalError("Unadvertised app tool ran") }
+            catch VisionFailure.message { passed += 1 }
+        }
+        func decode(_ action: String, batch: [String]? = nil) throws -> VisionStepResult {
+            let actions = batch.map { #","actions":[\#($0.joined(separator: ","))]"# } ?? ""
+            let body = #"{"model":"m","thought":"","action":\#(action)\#(actions)}"#
+            return try HTTPVisionClient.decodeStep(Data(body.utf8), appNames: ["mail_search"])
+        }
+        let accepted = try decode(click, batch: [click, wire])
+        let search = VisionAction.appTool(name: "mail_search", arguments: Data(#"{"query":"invoice"}"#.utf8))
+        precondition(accepted.actions == [.leftClick(x: 0.5, y: 0.5), search])
+        passed += 1
+        let max = String(repeating: "🐼", count: 2046)
+        func app(_ args: String) -> String { #"{"kind":"app_tool","name":"mail_search","arguments":\#(args)}"# }
+        _ = try decode(app(#"{"q":"\#(max)"}"#))
+        _ = try decode(app(#"{"q":[false,0.5,{"nested":true}]}"#))
+        passed += 2
+        for invalid in [wire.replacingOccurrences(of: "mail_search", with: "computer_use"),
+                        app("[]"), app("null"), app(#"{"q":[null]}"#), app(#"{"q":"\#(max)x"}"#),
+                        #"{"kind":"app_tool","name":"mail_search"}"#] {
+            do { _ = try decode(invalid); fatalError("Malformed app tool accepted") }
+            catch VisionFailure.message { passed += 1 }
+            do { _ = try decode(click, batch: [click, invalid]); fatalError("Malformed app tool batch accepted") }
+            catch VisionFailure.message { passed += 1 }
+        }
+        do { _ = try decode(wire, batch: [wire, click]); fatalError("Action after app tool") }
+        catch VisionFailure.message { passed += 1 }
+        print("PASS \(passed - before) app tool wire checks, legacy bodies, Local isolation, argument bounds and batches")
+    }
+
     static func tools() async throws {
         let before = passed
         let secrets = MemorySecretStore()
@@ -343,8 +577,8 @@ private struct VisionClientTests {
         }
         let latest = VisionObservation(imageJPEG: Data([1]), thumbnailJPEG: Data([2]), screenWidth: 10, screenHeight: 10,
                                        displayOriginX: 0, displayOriginY: 0, activeApp: "", windowTitle: "")
-        func step(_ client: HTTPVisionClient, _ output: VisionToolOutput? = nil) async throws -> VisionStepResult {
-            try await client.step(goal: "g", latest: latest, priorJPEG: nil, history: [], stepNumber: 1, toolOutput: output)
+        func step(_ client: any VisionClient, _ output: VisionToolOutput? = nil) async throws -> VisionStepResult {
+            try await client.step(goal: "g", latest: latest, priorJPEG: nil, history: [], stepNumber: 1, toolOutput: output, userNotes: [])
         }
         let click = envelope(#"{"kind":"left_click","x":0.5,"y":0.25}"#)
 
@@ -360,6 +594,18 @@ private struct VisionClientTests {
         precondition(sent["kind"] as? String == "shell" && sent["ok"] as? Bool == false)
         precondition((sent["output"] as? String) == String(repeating: "é", count: 8000))
         passed += 1
+        let accented = String(repeating: "e\u{301}", count: 5000)
+        _ = try await step(bambooed, VisionToolOutput(kind: "shell", result: .init(ok: true, output: accented)))
+        let output = bodies.all[2]["tool_output"] as! [String: Any]
+        precondition((output["output"] as! String).unicodeScalars.count == 8000)
+        passed += 1
+        do {
+            _ = try await bambooed.step(goal: accented, latest: latest, priorJPEG: nil, history: [], stepNumber: 1)
+            fatalError("Never send an over-limit goal or silently truncate user instructions")
+        } catch is VisionFailure {
+            precondition(bodies.all.count == 3)
+            passed += 1
+        }
         // Local mode: no tools field and no tool_output, even when one is passed.
         let localBodies = Bodies()
         _ = try await step(client(.local, click, bodies: localBodies),
@@ -460,6 +706,12 @@ private struct VisionClientTests {
                 fatalError("Expected invalid URL")
             } catch VisionFailure.notConfigured { passed += 1 }
         }
+        let remote = VisionSettings(mode: .local, localURL: "https://example.com")
+        let unsafe = HTTPVisionClient(settings: remote, secrets: secrets) { _ in fatalError("Local data left the Mac") }
+        do {
+            _ = try await step(unsafe)
+            fatalError("Expected a loopback-only Local URL")
+        } catch VisionFailure.notConfigured { passed += 1 }
         for code in [URLError.cannotConnectToHost, .notConnectedToInternet] {
             let offline = HTTPVisionClient(settings: VisionSettings(mode: .local), secrets: secrets) { _ in throw URLError(code) }
             let health = await offline.checkHealth()

@@ -30,7 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let snapshots = ["--snapshot", "--snapshot-settings", "--snapshot-harness",
                                     "--snapshot-answer", "--snapshot-typing", "--snapshot-activity",
-                                    "--snapshot-recovery", "--snapshot-assistant", "--snapshot-local"]
+                                    "--snapshot-recovery", "--snapshot-assistant", "--snapshot-local",
+                                    "--snapshot-onboarding", "--snapshot-suggestions", "--snapshot-general",
+                                    "--snapshot-dictation", "--snapshot-privacy", "--snapshot-connections"]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
@@ -76,18 +78,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Checks never touch the real conversation.
             let conversation = ConversationStore(directory: FileManager.default.temporaryDirectory
                                                     .appendingPathComponent("pandadive-chat-\(UUID().uuidString)"))
+            let pairing = MCPPairing(directory: conversation.directory.appendingPathComponent("MCP"))
             if args.contains("--self-test") {
                 let discovery = HarnessDiscovery(searchDirectories: ["/fixture"]) { $0 == "/fixture/claude" }
                 session = Session(defaults: UserDefaults(suiteName: checkSuite)!, secrets: MemorySecretStore(),
                                   harnessDiscovery: discovery, harnessRunner: { try await Self.fixtureChat($0) },
-                                  localModel: local, conversation: conversation)
+                                  localModel: local, conversation: conversation, pairing: pairing)
                 session.makeClient = { _, _ in driver }
             } else {
                 session = Session(defaults: UserDefaults(suiteName: checkSuite)!,
                                   secrets: MemorySecretStore(), transport: Fixture.transport,
                                   harnessDiscovery: Fixture.discovery,
                                   harnessRunner: { await driver.harnessReply($0) }, localModel: local,
-                                  conversation: conversation)
+                                  conversation: conversation, pairing: pairing)
             }
             session.makeDriver = { driver }
             // Fresh installs default to Bambooed; the existing checks were written against Local.
@@ -111,14 +114,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.hasShadow = false
         panel.animationBehavior = .none
+        // Exercise real window ordering in CLI checks without flashing panels over other apps.
+        if checking && snapshot == nil {
+            panel.alphaValue = 0
+            overlay.hideForChecks()
+        }
         let host = NSHostingView(rootView: DivePanel(state: session))
         host.sizingOptions = []
         panel.contentView = host
         session.resize = { [weak self] in self?.requestLayout() }
         session.dismiss = { [weak self] in self?.dismissPanel() }
+        overlay.onPause = { [weak self] in self?.session.pause() }
+        overlay.onResume = { [weak self] in self?.session.resume($0) }
+        overlay.onSteer = { [weak self] in self?.session.steer($0) }
+        overlay.onStop = { [weak self] in self?.stop() }
+        session.onVisionState = { [weak self] state, steering in
+            guard let self, snapshot == nil else { return }
+            overlay.updateState(state, allowsSteering: steering)
+        }
         session.onActivity = { [weak self] activity in
             guard let self, snapshot == nil else { return }
-            monitorScreenEscape(activity != nil && session.settings.mode == .harness)
             overlay.update(activity, shortcut: session.shortcut, anchor: orbCenter)
         }
         session.onClick = { [weak self] point in
@@ -136,13 +151,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
         NSApp.mainMenu = menu
         escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.keyCode == kVK_Escape, event.window == self.panel,
-                  self.session.presented else { return event }
+            guard let self, event.keyCode == kVK_Escape,
+                  self.session.running || (event.window == self.panel && self.session.presented),
+                  event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return event }
             self.session.close()
             return nil
         }
         if !checking || args.contains("--self-test") || args.contains("--check-agent") { bindShortcut(register: !args.contains("--check-agent")) }
         if !checking {
+            session.dictateAnywhere.start { [weak self] in self?.session.launchShortcut ?? .default }
+            session.connectPairedClients()
             let bar = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item = bar
             let logo = NSApp.applicationIconImage.copy() as! NSImage
@@ -154,6 +172,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopItem.target = self
             let settingsItem = actions.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
             settingsItem.target = self
+            let routinesItem = actions.addItem(withTitle: "Routines…", action: #selector(openRoutines), keyEquivalent: "")
+            routinesItem.target = self
             // Only the real app checks for updates; --self-test, checks and snapshots never reach this branch.
             let updater = Updater(repo: Bundle.main.object(forInfoDictionaryKey: "PandaDiveUpdateRepo") as? String,
                                   environment: .live())
@@ -168,6 +188,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 updater.installIfIdle()
                 let busy = session.busy
+                monitorScreenEscape(session.running)
+                if !busy { session.routines.tick() }
+                routinesItem.isHidden = busy
                 settingsItem.isHidden = busy
                 toggleItem.isHidden = busy
                 stopItem.isHidden = !busy
@@ -176,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 bar.button?.image = busy ? NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "Stop task") : logo
                 bar.button?.toolTip = busy ? "PandaDive working · Stop with \(session.shortcut)" : "PandaDive · \(session.shortcut)"
             }
+            session.routines.start()
             session.activityChanged()
             actions.addItem(.separator())
             actions.addItem(withTitle: "Quit PandaDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -267,8 +291,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             finish()
         }
     }
-    // While computer_use owns the screen the panel isn't key. Observe Escape only
-    // for that interval on an already trusted Mac. Ignore the driver's own keystrokes.
+    // Keep Escape active across model waits, approvals and pauses, even while
+    // a different app is key. Ignore keystrokes generated by the driver.
     private func monitorScreenEscape(_ enabled: Bool) {
         if !enabled {
             if let screenEscape { NSEvent.removeMonitor(screenEscape) }
@@ -286,6 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func stop() {
         if session.busy { session.close() }
     }
+    @objc private func openRoutines() { session.openRoutines() }
     @objc private func openSettings() {
         guard !session.busy else { return }
         session.showSettings = true
@@ -297,6 +322,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private func presentPanel() {
         guard snapshot == nil else { return }
+        if !checking && !session.presented {
+            session.loadSuggestions(for: NSWorkspace.shared.frontmostApplication)
+        }
         presentationEpoch += 1
         layout()
         panel.ignoresMouseEvents = false
@@ -342,6 +370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     /// The old binding stays registered until the new one succeeds, so a failure leaves everything as it was.
     private func changeShortcut(_ shortcut: LaunchShortcut) -> String? {
+        if let conflict = session.dictateAnywhere.launchConflict(shortcut) { return conflict }
         switch hotKeys.apply(shortcut) {
         case .failure(let error):
             return error.localizedDescription
@@ -356,9 +385,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationWillTerminate(_ notification: Notification) {
         guard session != nil else { return }
+        session.shutdown()
+        monitorScreenEscape(false)
+        session.dictateAnywhere.shutdown()
+        session.pairing.stop()
         session.localModel.stop()
         presentationEpoch += 1
-        session.reset()
         overlay.update(nil, shortcut: session.shortcut, anchor: orbCenter)
         if let handler { RemoveEventHandler(handler) }
         if let escape { NSEvent.removeMonitor(escape) }
@@ -653,6 +685,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func renderSnapshot(_ mode: String, dark: Bool, path: String) async {
         switch mode {
+        case "--snapshot-onboarding":
+            session.setup.reopen()
+        case "--snapshot-suggestions":
+            session.suggestions = Suggestions.chips(bundleID: "com.apple.Safari", selected: true)
+        case "--snapshot-general", "--snapshot-dictation", "--snapshot-privacy", "--snapshot-connections":
+            session.showSettings = true
+            session.settingsTab = SettingsTab.allCases.first { "--snapshot-" + $0.rawValue.lowercased() == mode } ?? .provider
         case "--snapshot-assistant":
             session.settings.mode = .harness
             session.settings.harnessKind = .claude
@@ -749,6 +788,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum PandaDive {
     @MainActor static func main() {
         let args = CommandLine.arguments
+        if args.dropFirst().first == "--mcp-client" {
+            guard args.count == 3 else { exit(64) }
+            exit(MCPRelay.run(clientID: args[2]))
+        }
         if args.dropFirst().first == "--mcp-stdio" {
             guard args.count == 3 else { exit(64) }
             exit(MCPRelay.run(socketPath: args[2],

@@ -15,25 +15,25 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.14.0</string>
+	<string>0.16.0</string>
 	<key>CFBundleVersion</key>
-	<string>33</string>
+	<string>36</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Search Notes and Mail, prepare drafts, create notes and control Music for your requests.</string>
+	<string>Read browser tabs, Notes and Mail, prepare drafts, create notes and control Music for your requests.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Read calendar events for your requests and add events after you approve them.</string>
+	<string>Read calendar events for your requests and add, edit or delete events with your approval.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Look up names, email addresses and phone numbers to answer your requests.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Dictate a request when you turn on the microphone. Review the words before sending.</string>
+	<string>Dictate requests or hold a shortcut to insert text or instruct a rewrite in another app.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>List your reminders and create or complete reminders after you approve them.</string>
+	<string>List reminders and, with your approval, create or complete them or undo changes.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Convert your voice to editable text on this Mac.</string>
 	<key>PandaDiveUpdateRepo</key>

@@ -203,8 +203,8 @@ final class HarnessAssistant {
         case .claude:
             let file = try config("mcp.json", ["mcpServers": ["pandadive": server]])
             args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-                    "--no-session-persistence", "--restricted", "--disable-slash-commands",
-                    "--tools", "", "--mcp-config", file, "--strict-mcp-config",
+                    "--no-session-persistence"] + HarnessKind.restrictedClaude + [
+                    "--tools", "", "--mcp-config", file,
                     "--allowedTools", "mcp__pandadive__*", "--permission-mode", "dontAsk"] + options + [text]
         case .codex:
             // HarnessInvocation only passes PATH. Use its private stdin pipe to export values
@@ -226,8 +226,8 @@ final class HarnessAssistant {
             """
             executable = "/bin/sh"
             args = ["-c", launch, "pandadive-codex"] + keys + ["--", path]
-            args += ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
-                    "-s", "read-only", "--disable", "shell_tool", "--disable", "hooks", "--disable", "plugins",
+            args += ["exec", "--json", "--ephemeral", "--skip-git-repo-check"]
+            args += HarnessKind.restrictedCodex + [
                     "-c", "mcp_servers.pandadive.command=\(try chatJSON(mcp.executable))",
                     "-c", "mcp_servers.pandadive.args=\(try chatJSON(mcp.args))",
                     "-c", "mcp_servers.pandadive.env_vars=\(try chatJSON(keys))"]

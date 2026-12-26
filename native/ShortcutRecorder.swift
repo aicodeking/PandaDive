@@ -10,6 +10,8 @@ struct LaunchShortcut: Codable, Equatable {
     static let `default` = LaunchShortcut(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(controlKey | optionKey))
     static let fallback = LaunchShortcut(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(controlKey | optionKey | shiftKey))
     static let defaultsKey = "launchShortcut"
+    static let dictate = LaunchShortcut(keyCode: UInt32(kVK_ANSI_D), carbonModifiers: UInt32(controlKey | optionKey))
+    static let rewrite = LaunchShortcut(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: UInt32(controlKey | optionKey))
 
     struct Invalid: LocalizedError, Equatable {
         let message: String
@@ -57,15 +59,23 @@ struct LaunchShortcut: Codable, Equatable {
     }
 
     static func load(_ defaults: UserDefaults = .standard) -> LaunchShortcut {
-        guard let data = defaults.data(forKey: defaultsKey),
+        load(defaults, forKey: defaultsKey, fallback: .default)
+    }
+
+    static func load(_ defaults: UserDefaults, forKey key: String, fallback: LaunchShortcut) -> LaunchShortcut {
+        guard let data = defaults.data(forKey: key),
               let s = try? JSONDecoder().decode(LaunchShortcut.self, from: data),
-              s.validate() == nil else { return .default }
+              s.validate() == nil else { return fallback }
         return s
     }
 
     func save(_ defaults: UserDefaults = .standard) {
-        if self == .default { defaults.removeObject(forKey: Self.defaultsKey); return }
-        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.defaultsKey) }
+        save(defaults, forKey: Self.defaultsKey, fallback: .default)
+    }
+
+    func save(_ defaults: UserDefaults, forKey key: String, fallback: LaunchShortcut) {
+        if self == fallback { defaults.removeObject(forKey: key); return }
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: key) }
     }
 
     private static let functionKeys: [Int: String] = [
@@ -150,8 +160,18 @@ final class HotKeyRegistrar {
 /// Click, then press a key combo. Esc cancels, Delete resets to the default.
 struct ShortcutRecorderField: View {
     let shortcut: LaunchShortcut
+    let resetTo: LaunchShortcut
+    let name: String
     /// Return nil on success or a user-facing error (the caller applies + persists).
     let onChange: (LaunchShortcut) -> String?
+
+    init(shortcut: LaunchShortcut, resetTo: LaunchShortcut = .default, name: String = "Launch shortcut",
+         onChange: @escaping (LaunchShortcut) -> String?) {
+        self.shortcut = shortcut
+        self.resetTo = resetTo
+        self.name = name
+        self.onChange = onChange
+    }
 
     @State private var recording = false
     @State private var error: String?
@@ -167,14 +187,15 @@ struct ShortcutRecorderField: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(recording ? .accentColor : nil)
-                .accessibilityLabel("Launch shortcut")
+                .accessibilityLabel(name)
                 .accessibilityValue(recording ? "Recording, press the new shortcut" : shortcut.label)
                 .accessibilityHint("Activate, then press a key combination. Escape cancels.")
 
-                Button("Reset to \(LaunchShortcut.default.label)") { commit(.default) }
+                Button("Reset to \(resetTo.label)") { commit(resetTo) }
                     .buttonStyle(.borderless)
-                    .disabled(shortcut == .default)
-                    .accessibilityLabel("Reset launch shortcut to Control Option Space")
+                    .disabled(shortcut == resetTo)
+                    .accessibilityLabel(resetTo == .default ? "Reset launch shortcut to Control Option Space" :
+                        "Reset \(name) to \(resetTo.label)")
             }
             if let error {
                 Text(error).font(.caption).foregroundStyle(.red)
@@ -193,7 +214,7 @@ struct ShortcutRecorderField: View {
             let mods = LaunchShortcut.carbon(from: event.modifierFlags)
             switch (Int(event.keyCode), mods) {
             case (kVK_Escape, 0): stop()
-            case (kVK_Delete, 0), (kVK_ForwardDelete, 0): commit(.default)
+            case (kVK_Delete, 0), (kVK_ForwardDelete, 0): commit(resetTo)
             default: commit(LaunchShortcut(keyCode: UInt32(event.keyCode), carbonModifiers: mods))
             }
             return nil

@@ -30,20 +30,28 @@ ditto --noextattr --norsrc "$app" "$work/src/PandaDive.app"
 ln -s /Applications "$work/src/Applications"
 
 hdiutil create -quiet -volname PandaDive -srcfolder "$work/src" -fs HFS+ -format UDRW -ov "$work/rw.dmg"
-# Browsable (no -nobrowse) so Finder can lay out the window; the volume may get a suffix if one is already mounted.
-attached=$(hdiutil attach -readwrite -noverify -noautoopen "$work/rw.dmg")
+# Supply a previous PandaDive volume’s .DS_Store to package without opening Finder.
+browse=
+if [ -n "${PANDADIVE_DMG_LAYOUT:-}" ]; then
+    browse=-nobrowse
+fi
+attached=$(hdiutil attach $browse -readwrite -noverify -noautoopen "$work/rw.dmg")
 dev=$(printf '%s\n' "$attached" | awk '/\/Volumes\// { print $1; exit }')
 vol=$(printf '%s\n' "$attached" | awk -F '\t' '/\/Volumes\// { print $NF; exit }')
 [ -n "$vol" ] || { echo "Could not mount $work/rw.dmg" >&2; exit 1; }
-# Run the layout as an applet: it has its own Automation (TCC) identity, so it works when this shell
-# (e.g. a CI or agent process) may not send Apple events to Finder. No GUI session: open fails, layout skipped.
-sed -e "s|__VOLUME__|$(basename "$vol")|" -e "s|__MARKER__|$work/layout.ok|" "$here/packaging/dmg-layout.applescript" > "$work/layout.applescript"
-osacompile -o "$work/layout.app" "$work/layout.applescript"
-perl -e 'alarm 90; exec @ARGV' open -W -n "$work/layout.app" || true
-if [ -f "$work/layout.ok" ]; then
-    sync
+if [ -n "${PANDADIVE_DMG_LAYOUT:-}" ]; then
+    cp "$PANDADIVE_DMG_LAYOUT" "$vol/.DS_Store"
 else
-    echo "WARNING: Finder layout failed (Automation permission for Finder?); DMG will open without the arrow layout." >&2
+    # Run the layout as an applet: it has its own Automation (TCC) identity, so it works when this shell
+    # (e.g. a CI or agent process) may not send Apple events to Finder. No GUI session: open fails, layout skipped.
+    sed -e "s|__VOLUME__|$(basename "$vol")|" -e "s|__MARKER__|$work/layout.ok|" "$here/packaging/dmg-layout.applescript" > "$work/layout.applescript"
+    osacompile -o "$work/layout.app" "$work/layout.applescript"
+    perl -e 'alarm 90; exec @ARGV' open -W -n "$work/layout.app" || true
+    if [ -f "$work/layout.ok" ]; then
+        sync
+    else
+        echo "WARNING: Finder layout failed (Automation permission for Finder?); DMG will open without the arrow layout." >&2
+    fi
 fi
 # Volume icon after the layout: Finder deletes .VolumeIcon.icns while it lays out the window.
 icns="$app/Contents/Resources/PandaDive.icns"

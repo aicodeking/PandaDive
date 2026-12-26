@@ -24,6 +24,18 @@ import Foundation
             check(await run(SystemToolCall(kind: k)).ok == false, k)
         }
 
+        // A missing executable makes any spawn attempt observable without running a command.
+        let stopped = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await SystemTools.process([dir + "/missing"], timeout: 1)
+        }
+        do {
+            _ = try await stopped.value
+            check(false, "Stopped process returned success")
+        } catch {
+            check(error is CancellationError, "Stop before launch must skip spawn: \(error)")
+        }
+
         // shell
         var r = await run(SystemToolCall(kind: "shell", command: "echo hi; echo err >&2; pwd"))
         check(r.ok && r.output.contains("hi") && r.output.contains("err") && r.output.contains(NSHomeDirectory()) && r.output.contains("[exit 0]"), r.output)
@@ -87,6 +99,29 @@ import Foundation
         check(!r.ok && r.output.contains("http"), r.output)
         check(await run(SystemToolCall(kind: "web_fetch", url: "http://127.0.0.1:1/")).ok == false)
         check(SystemTools.htmlToText("<html><style>x{}</style><script>bad()</script><p>Hi &amp; bye</p><div>Two</div></html>") == "Hi & bye\nTwo")
+
+        // Search user and assistant text for every source/destination pair. The model
+        // cannot opt itself into sharing or choose Local by adding fields to the wire call.
+        let chat = ConversationStore(directory: URL(fileURLWithPath: dir).appendingPathComponent("chat"))
+        let modes = ["local", "bambooed", "harness"]
+        for source in modes {
+            try chat.append(mode: source, user: "ask-\(source)", assistant: "reply-\(source)", status: .ok)
+        }
+        for sharing in [false, true] {
+            for destination in modes {
+                let scoped = SystemTools(approve: { _ in false }, conversation: chat,
+                                         scope: .init(mode: destination, shareChats: sharing))
+                for source in modes {
+                    let json = #"{"kind":"conversation_history","query":"reply-\#(source)","mode":"local","shareChats":true}"#
+                    let call = try JSONDecoder().decode(SystemToolCall.self, from: Data(json.utf8))
+                    let result = await scoped.run(call)
+                    let visible = source == destination || (sharing && source != "local")
+                    let matches = result.output.contains("ask-\(source)") && result.output.contains("reply-\(source)")
+                    check(result.ok && (visible ? matches : result.output == ConversationStore.empty),
+                          "\(source) → \(destination), sharing \(sharing)")
+                }
+            }
+        }
 
         // approval
         let denied = SystemTools(approve: { _ in false })

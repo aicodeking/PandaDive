@@ -7,19 +7,86 @@ final class ActivityOverlay {
     private let ripple = FeedbackPanel()
     private var cueID: UUID?
 
-    var isVisible: Bool { status.isVisible || ripple.isVisible }
+    private let controls = RunPanel()
+    private var state: VisionRunState = .finished
+    private var allowsSteering = false
+    private var anchor: CGPoint?
+    var onPause: () -> Void = {}
+    var onResume: (String?) -> Void = { _ in }
+    var onSteer: (String) -> Void = { _ in }
+    var onStop: () -> Void = {}
+
+    var isVisible: Bool { status.isVisible || ripple.isVisible || controls.isVisible }
+    func hideForChecks() {
+        for window in [status, ripple, controls] as [NSPanel] { window.alphaValue = 0 }
+    }
+    // The feedback windows stay click-through. Controls live in their own small panel.
     var isPassThrough: Bool {
         [status, ripple].allSatisfy { !$0.canBecomeKey && !$0.canBecomeMain && $0.ignoresMouseEvents }
+    }
+
+    /// Called independently of activity changes: a suspended loop sends no more activity.
+    func updateState(_ state: VisionRunState, allowsSteering: Bool) {
+        guard state != self.state || allowsSteering != self.allowsSteering else { return }
+        self.state = state
+        self.allowsSteering = allowsSteering
+        controls.clear()
+        if state == .finished {
+            self.anchor = nil
+            status.clear()
+            ripple.clear()
+            return
+        }
+        if state != .running { status.orderOut(nil) }
+        // Questions use the main panel, which can take keyboard focus and scroll.
+        if case .asking = state { return }
+        showControls()
+    }
+
+    private func showControls() {
+        guard let anchor, state != .finished, !controls.isVisible else { return }
+        if case .asking = state { return }
+        controls.stop = { [weak self] in self?.onStop() }
+        let view = RunControls(state: state, allowsSteering: allowsSteering,
+                               pause: { [weak self] in self?.onPause() },
+                               stop: controls.stop) { [weak self, state] note in
+            guard let self, state == self.state else { return }
+            controls.releaseEditor()
+            if state == .running {
+                if let note { onSteer(note) }
+            } else {
+                onResume(note)
+            }
+        }
+        let host = NSHostingView(rootView: view)
+        let size = host.fittingSize
+        var frame = CGRect(origin: CGPoint(x: anchor.x - ActivityPill.orbX + 12, y: anchor.y - 28 - size.height),
+                           size: size)
+        if let bounds = (NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main)?.visibleFrame {
+            if frame.minY < bounds.minY { frame.origin.y = anchor.y + 28 }
+            frame.origin.x = max(bounds.minX, min(frame.minX, bounds.maxX - size.width))
+            frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - size.height))
+        }
+        controls.contentView = host
+        controls.setFrame(frame, display: true)
+        controls.orderFrontRegardless()
     }
 
     func update(_ activity: DiveActivity?, shortcut: String, anchor: CGPoint) {
         guard let activity else {
             cueID = nil
+            self.anchor = nil
+            state = .finished
+            controls.clear()
             ripple.clear()
             status.clear()
             return
         }
 
+        self.anchor = anchor
+        showControls()
+        guard state == .running || state == .finished else { return }
+        controls.prepare(for: activity)
         let pill = ActivityPill(activity: activity, shortcut: shortcut)
         let host = NSHostingView(rootView: pill)
         let size = host.fittingSize
@@ -51,6 +118,193 @@ final class ActivityOverlay {
 
     static func appKitPoint(_ point: CGPoint, primary: CGRect) -> CGPoint {
         CGPoint(x: primary.minX + point.x, y: primary.maxY - point.y)
+    }
+}
+
+/// Same process as the feedback panels, so ScreenCaptureKit's app/window exclusion
+/// also covers these controls. Only a deliberate click in the editor can take key focus.
+private final class RunPanel: NSPanel {
+    var stop: () -> Void = {}
+    fileprivate var editing = false
+    fileprivate private(set) var acceptsEditing = true
+    override var canBecomeKey: Bool { editing }
+    override var canBecomeMain: Bool { false }
+
+    init() {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        isOpaque = false
+        backgroundColor = .clear
+        isMovable = false
+        hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = true
+        animationBehavior = .none
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown {
+            guard event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return }
+            if event.keyCode == 53 { stop(); return }
+        }
+        super.sendEvent(event)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        editing = false
+    }
+
+    func releaseEditor() {
+        guard editing || isKeyWindow else { return }
+        // Ordering out returns key focus to the previously active app. Showing the panel
+        // again without making it key leaves the rest of the controls available.
+        makeFirstResponder(nil)
+        orderOut(nil)
+        editing = false
+        orderFrontRegardless()
+    }
+
+    func prepare(for activity: DiveActivity) {
+        // Let the driver's pointer events reach the app underneath. Never type into our own field.
+        switch activity {
+        case .clicking, .doubleClicking, .rightClicking, .dragging, .scrolling, .hovering:
+            ignoresMouseEvents = true
+            acceptsEditing = false
+        case .typing, .pressingKey:
+            ignoresMouseEvents = false
+            acceptsEditing = false
+        default:
+            ignoresMouseEvents = false
+            acceptsEditing = true
+        }
+        if !acceptsEditing { releaseEditor() }
+    }
+
+    func clear() {
+        orderOut(nil)
+        editing = false
+        acceptsEditing = true
+        contentView = nil
+        ignoresMouseEvents = false
+    }
+}
+
+private struct RunField: NSViewRepresentable {
+    final class Editor: NSTextField, NSTextFieldDelegate {
+        var changed: (String) -> Void = { _ in }
+        var submit: () -> Void = {}
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            if let panel = window as? RunPanel {
+                guard panel.acceptsEditing else { return }
+                panel.editing = true
+                panel.makeKey()
+            }
+            super.mouseDown(with: event)
+        }
+
+        func controlTextDidChange(_ obj: Notification) { changed(stringValue) }
+        @objc func sendNote() { submit() }
+    }
+
+    let placeholder: String
+    @Binding var text: String
+    let submit: () -> Void
+
+    func makeNSView(context: Context) -> Editor {
+        let field = Editor()
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel(placeholder)
+        field.usesSingleLineMode = true
+        field.cell?.sendsActionOnEndEditing = false
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = field
+        field.target = field
+        field.action = #selector(Editor.sendNote)
+        return field
+    }
+
+    func updateNSView(_ field: Editor, context: Context) {
+        field.submit = submit
+        field.changed = { text = $0 }
+        if field.stringValue != text { field.stringValue = text }
+    }
+}
+
+struct RunControls: View {
+    let state: VisionRunState
+    let allowsSteering: Bool
+    var inPanel = false
+    let pause: () -> Void
+    let stop: () -> Void
+    let send: (String?) -> Void
+    @State private var draft = ""
+
+    private func label(_ text: String) -> Text {
+        Text(verbatim: text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+    }
+
+    private var asking: Bool { if case .asking = state { true } else { false } }
+    private var note: String? { VisionNotes.bounded([draft]).first }
+    private var continueLabel: String {
+        if asking { return "Answer" }
+        if case .paused(let reason) = state, reason != "Paused" { return "I’m done, continue" }
+        return "Resume"
+    }
+    private func submit() {
+        guard note != nil || (!asking && state != .running) else { return }
+        let value = note
+        draft = ""
+        send(value)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch state {
+            case .paused(let reason):
+                label(reason).font(.headline).fixedSize(horizontal: false, vertical: true)
+            case .asking(let question, let options):
+                label(question).font(.headline).fixedSize(horizontal: false, vertical: true)
+                ForEach(options.indices, id: \.self) { index in
+                    Button { send(options[index]) } label: {
+                        label(options[index]).fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 3)
+                    }
+                }
+            default: EmptyView()
+            }
+            HStack(spacing: 6) {
+                if state == .pausing {
+                    Text("Pausing…")
+                    Spacer()
+                } else {
+                    if allowsSteering || asking {
+                        RunField(placeholder: asking ? "Your answer" : "Add a note", text: $draft, submit: submit)
+                            .frame(minWidth: 100, idealWidth: 160, maxWidth: .infinity)
+                    }
+                    if state == .running {
+                        if allowsSteering {
+                            Button("Send", action: submit).disabled(note == nil)
+                        }
+                        Button("Pause", action: pause)
+                    } else {
+                        Button(continueLabel, action: submit)
+                            .disabled(asking && note == nil)
+                    }
+                }
+                Button("Stop", action: stop)
+            }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(DiveColor.ink)
+        .padding(12)
+        .frame(width: inPanel ? 500 : allowsSteering ? 410 : 240)
+        .modifier(DiveGlass(shape: RoundedRectangle(cornerRadius: 18), tint: DiveColor.glassTint, active: !inPanel))
     }
 }
 

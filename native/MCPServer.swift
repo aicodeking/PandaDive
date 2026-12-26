@@ -12,7 +12,11 @@ struct MCPLaunch: Equatable, Sendable {
 
 private typealias Object = [String: Any]
 
-private enum LocalSocket {
+enum LocalSocket {
+    static func sameUser(_ fd: Int32) -> Bool {
+        var uid: uid_t = 0, gid: gid_t = 0
+        return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid()
+    }
     static func check(_ value: Int32) throws {
         if value < 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
@@ -55,7 +59,7 @@ private enum LocalSocket {
         }
     }
 
-    static func line(_ object: Object) -> Data {
+    static func line(_ object: [String: Any]) -> Data {
         var data = (try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])) ?? Data()
         data.append(10)
         return data
@@ -140,15 +144,16 @@ final class MCPServer {
 // All socket operations here are nonblocking. A peer processes one request at a time
 // so tool events, confirmations and responses stay ordered even with pipelined input.
 @MainActor
-private final class MCPPeer {
+final class MCPPeer {
     private let fd: Int32
-    private let token: String
-    private let rpc: MCPRequests
+    private let authorize: @MainActor ([String: String]) -> MCPRequests?
+    private var rpc: MCPRequests?
+    var clientID: String? { rpc?.access?.clientID }
     private let onClose: @MainActor () -> Void
     private let reader: DispatchSourceRead
     private var writer: DispatchSourceWrite?
     private var request: Task<Void, Never>?
-    private var authenticated = false
+    private var authenticated: Bool { rpc != nil }
     private var closed = false
     private var input = Data()
     private var output = Data()
@@ -157,9 +162,21 @@ private final class MCPPeer {
     init(fd: Int32, token: String, toolbox: AppleToolbox, systemTools: SystemTools,
          onEvent: @escaping @MainActor (ToolCallEvent) -> Void, onClose: @escaping @MainActor () -> Void) {
         self.fd = fd
-        self.token = token
         self.onClose = onClose
-        self.rpc = MCPRequests(toolbox: toolbox, systemTools: systemTools, onEvent: onEvent)
+        authorize = { hello in
+            guard hello.count == 1, hello["token"] == token else { return nil }
+            return MCPRequests(toolbox: toolbox, systemTools: systemTools, onEvent: onEvent)
+        }
+        reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+    }
+
+    init(fd: Int32, pairing: MCPPairing, onClose: @escaping @MainActor () -> Void) {
+        self.fd = fd
+        self.onClose = onClose
+        authorize = { [weak pairing] hello in
+            guard let access = pairing?.authenticate(hello) else { return nil }
+            return MCPRequests(toolbox: access.toolbox, systemTools: access.systemTools, access: access, onEvent: { _ in })
+        }
         reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
     }
 
@@ -208,15 +225,15 @@ private final class MCPPeer {
         }
         let line = input.prefix(upTo: end)
         input.removeSubrange(...end)
-        if !authenticated {
+        guard let rpc else {
             guard let hello = try? JSONDecoder().decode([String: String].self, from: line),
-                  hello.count == 1, hello["token"] == token else { closeConnection(); return }
-            authenticated = true
+                  let session = authorize(hello) else { closeConnection(); return }
+            self.rpc = session
             processNext()
             return
         }
         if !readPaused { reader.suspend(); readPaused = true }
-        request = Task { [weak self, rpc] in
+        request = Task { [weak self] in
             guard !Task.isCancelled else { return }
             let response = await rpc.reply(to: line)
             guard let self, !closed else { return }
@@ -250,13 +267,16 @@ private final class MCPPeer {
 
 @MainActor
 private final class MCPRequests {
+    let access: MCPAccess?
     private let toolbox: AppleToolbox
     private let systemTools: SystemTools
     private let onEvent: @MainActor (ToolCallEvent) -> Void
     private let prefix = UUID().uuidString
     private var sequence = 0
 
-    init(toolbox: AppleToolbox, systemTools: SystemTools, onEvent: @escaping @MainActor (ToolCallEvent) -> Void) {
+    init(toolbox: AppleToolbox, systemTools: SystemTools, access: MCPAccess? = nil,
+         onEvent: @escaping @MainActor (ToolCallEvent) -> Void) {
+        self.access = access
         self.toolbox = toolbox
         self.systemTools = systemTools
         self.onEvent = onEvent
@@ -290,9 +310,11 @@ private final class MCPRequests {
         case "ping":
             result = [:]
         case "tools/list":
-            result = ["tools": toolbox.specs.map { tool -> Object in
+            let apple = toolbox.specs.filter { access?.allows($0.name) ?? true }
+            let system = SystemToolSpec.all.filter { access?.allows($0.name) ?? true }
+            result = ["tools": apple.map { tool -> Object in
                 ["name": tool.name, "title": tool.title, "description": tool.description, "inputSchema": tool.inputSchema]
-            } + SystemToolSpec.all.map { tool -> Object in
+            } + system.map { tool -> Object in
                 ["name": tool.name, "title": tool.title, "description": tool.description, "inputSchema": tool.inputSchema]
             }]
         case "tools/call":
@@ -300,10 +322,25 @@ private final class MCPRequests {
                   let args = (params["arguments"] ?? Object()) as? Object else {
                 return invalidCall(id, name: params["name"] as? String)
             }
-            let value = SystemTools.kinds.contains(name)
-                ? await callSystem(name, args, id: callID(id))
-                : await toolbox.call(name, args, id: callID(id), onEvent: onEvent)
-            result = ["content": [["type": "text", "text": value.text]], "isError": value.isError]
+            let value: ToolOutput
+            // Check the original envelope before decoding can drop or replace fields.
+            let denied: String?
+            do { try systemTools.policy?.require(name, args); denied = nil }
+            catch { denied = error.localizedDescription }
+            if let denied {
+                let event = ToolCallEvent(id: callID(id), tool: name, title: name, arguments: "{}",
+                                          status: .failed, error: denied)
+                onEvent(event)
+                value = ToolOutput(text: denied, card: .text(denied), isError: true)
+            } else if let access, !(await access.prepare(name, args)) {
+                value = ToolOutput(text: "Tool not permitted for this client.", card: .text(""), isError: true)
+            } else {
+                value = SystemTools.kinds.contains(name)
+                    ? await callSystem(name, args, id: callID(id))
+                    : await toolbox.call(name, args, id: callID(id), onEvent: onEvent)
+            }
+            let denial = access?.denial
+            result = ["content": [["type": "text", "text": denial ?? value.text]], "isError": denial != nil || value.isError]
         default:
             return failure(id, -32601, "Method not found")
         }
@@ -443,10 +480,48 @@ struct SystemToolSpec {
 enum MCPRelay {
     static func run(socketPath: String, token: String) -> Int32 {
         guard !token.isEmpty, let fd = try? LocalSocket.open(socketPath, listenForClients: false) else { return 1 }
+        return forward(fd, hello: ["token": token])
+    }
+
+    static func run(clientID: String, directory: URL = MCPFiles.directory) -> Int32 {
+        let files = MCPFiles(root: directory)
+        guard (try? files.checkDirectory()) != nil,
+              let fd = try? LocalSocket.open(files.socketPath, listenForClients: false) else {
+            return unavailable("PandaDive is not running or MCP is disabled. Open PandaDive and enable MCP in Settings.")
+        }
+        guard LocalSocket.sameUser(fd), let token = try? files.readToken(clientID) else {
+            close(fd)
+            return unavailable("PandaDive pairing unavailable. Pair this client again in Settings.")
+        }
+        return forward(fd, hello: ["client": clientID, "token": token.base64EncodedString()])
+    }
+
+    // Reply to the client's initialize request even when there is no app to relay to.
+    private static func unavailable(_ message: String) -> Int32 {
+        _ = fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1)
+        var data = Data(), bytes = [UInt8](repeating: 0, count: 4096)
+        var source = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while data.count < 1_048_576, ProcessInfo.processInfo.systemUptime < deadline, poll(&source, 1, 2000) > 0 {
+            let count = read(STDIN_FILENO, &bytes, bytes.count)
+            guard count > 0 else { break }
+            data.append(contentsOf: bytes.prefix(count))
+            if bytes.prefix(count).contains(10) { break }
+        }
+        let first = data.prefix { $0 != 10 }
+        let request = try? JSONSerialization.jsonObject(with: first) as? Object
+        let id = request?["id"]
+        let response = LocalSocket.line(["jsonrpc": "2.0", "id": (id is String || id is NSNumber) ? id! : NSNull(),
+                                         "error": ["code": -32001, "message": message]])
+        try? FileHandle.standardOutput.write(contentsOf: response)
+        return 1
+    }
+
+    private static func forward(_ fd: Int32, hello: [String: String]) -> Int32 {
         defer { close(fd) }
         // A closed harness pipe must produce an error return, not SIGPIPE.
         _ = fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1)
-        var pending = LocalSocket.line(["token": token])
+        var pending = LocalSocket.line(hello)
         var inputOpen = true
         var bytes = [UInt8](repeating: 0, count: 16_384)
         let incoming = Int16(POLLIN | POLLHUP | POLLERR)

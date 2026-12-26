@@ -1,0 +1,84 @@
+name: PandaDive release checks
+on:
+  push:
+    branches: ['release/**']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Prerelease tag to verify (leave blank for native tests)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check platform and select suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          echo "macOS SDK $sdk"
+          test "${sdk%%.*}" -ge 26
+          # Push this same commit to release/verify/vX.Y.Z before dispatch is on main.
+          if [[ "$GITHUB_REF_NAME" == release/verify/* ]]; then
+            TAG=${GITHUB_REF_NAME#release/verify/}
+          fi
+          [[ -z "$TAG" || "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+      - name: Native tests
+        if: env.TAG == ''
+        run: ./test-native.sh
+      - name: Verify prerelease and update from 0.14.0
+        if: env.TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true
+          for tag in "$TAG" v0.14.0; do
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -p PandaDive.dmg -D "$tag"
+            shasum -a 256 "$tag/PandaDive.dmg"
+          done
+          dmg="$PWD/$TAG/PandaDive.dmg"
+          codesign --verify --deep --strict --verbose=2 "$dmg"
+          spctl --assess --type open --context context:primary-signature -vv "$dmg"
+          xcrun stapler validate "$dmg"
+          mkdir new old
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/new" "$dmg"
+          app="$PWD/new/PandaDive.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute -vv "$app"
+          xcrun stapler validate "$app"
+          test -s new/.DS_Store
+          test -s new/.background/background.tiff
+          test "$(readlink new/Applications)" = /Applications
+          "$app/Contents/MacOS/PandaDive" --self-test
+          "$app/Contents/MacOS/PandaDive" --check-agent
+          hdiutil detach "$PWD/new"
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/old" v0.14.0/PandaDive.dmg
+          target="$PWD/PandaDive.app"
+          ditto old/PandaDive.app "$target"
+          info="$target/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$info")" = 0.14.0
+          old/PandaDive.app/Contents/MacOS/PandaDive --update-from "$dmg" --install-to "$target"
+          hdiutil detach "$PWD/old"
+          codesign --verify --deep --strict --verbose=2 "$target"
+          version=$(plutil -extract CFBundleShortVersionString raw "$info")
+          build=$(plutil -extract CFBundleVersion raw "$info")
+          echo "Installed $version ($build)"
+          test "v$version" = "$TAG"
+          test "$version ($build)" = "0.16.0 (36)"

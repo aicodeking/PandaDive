@@ -1,4 +1,7 @@
 import Foundation
+import AppKit
+import EventKit
+import PDFKit
 
 @MainActor
 private final class Fixture {
@@ -8,6 +11,15 @@ private final class Fixture {
     var commands: [(String, [String], String?)] = []
     var calls: [String] = []
     var steps = 0
+    var nativeArgs = [[String: String]]()
+    var review: ((PlanReview) -> Void)?
+    var browserID = "com.apple.Safari"
+    var blocked = false
+    var changed = false
+    var editedDuringDelete = false
+    var noSelection = false
+    var noteSnapshot = [String]()
+    var revision = "v1"
 
     init(home: URL) { self.home = home }
 
@@ -19,17 +31,32 @@ private final class Fixture {
         },
         confirm: { event in
             self.approvals.append(event)
+            if let plan = event.plan { self.review?(plan) }
             return self.allow
         },
-        native: { name, _ in
+        native: { name, args in
+            self.nativeArgs.append(args)
             self.calls.append(name)
             let card: ToolCard
             switch name {
-            case "calendar_events", "calendar_create_event": card = .events([])
+            case "message_draft": card = .text(args["text"]!)
+            case "calendar_update_preview", "calendar_delete_preview":
+                return ToolOutput(text: self.revision, card: .facts(title: "Calendar change", rows: [
+                    .init(label: "Before", value: "Original"), .init(label: "After", value: args["title"] ?? "Deleted")
+                ]))
+            case "calendar_update", "calendar_delete":
+                try CalendarEdit.verify(self.revision, expected: args["_revision"] ?? "")
+                card = .events([])
+            case "calendar_create_event", "reminders_create":
+                if args["title"] == "Unavailable" { throw AppleToolError("No permission") }
+                return ToolOutput(text: name, card: .text(name), receipt: .init(changes: [
+                    .init(tool: name, itemID: "created", summary: args["title"]!, bundleID: "test")
+                ]))
+            case "calendar_events": card = .events([])
             case "calendar_preview":
                 card = .events([.init(title: "Saved", start: .now, end: .now + 60, calendar: "Home", location: nil, color: "#34AADC"),
                                 .init(title: "New", start: .now, end: .now + 60, calendar: "Work", location: nil, isProposed: true)])
-            case "reminders_list", "reminders_create", "reminders_complete": card = .reminders([])
+            case "reminders_list", "reminders_complete": card = .reminders([])
             case "contacts_search": card = .contacts([])
             case "open_app", "open_url": card = .text("Opened")
             case "system_info", "clipboard_read", "clipboard_write": card = .facts(title: name, rows: [])
@@ -48,14 +75,33 @@ private final class Fixture {
             case "/usr/bin/osascript":
                 precondition(args.first == "-" && program!.contains("on run argv"))
                 if program!.contains("output volume") { return "54" }
-                if program!.contains("make new note") { return "Inbox" }
-                if program!.contains("outgoing message") { return "" }
+                if program!.contains("make new note") {
+                    self.noteSnapshot = ["x-coredata://test/ICNote/p1", "folder", args[1], args[2], "date"]
+                    return String(decoding: try JSONEncoder().encode([self.noteSnapshot + ["Inbox"]]), as: UTF8.self)
+                }
+                if program!.contains("delete ") {
+                    if self.editedDuringDelete {
+                        let deletion = program!.split(separator: "\n").first { $0.contains("delete (every note") }
+                        let conditions = ["of folder id folderID", "whose id is noteID", "name is savedTitle",
+                                          "body is savedBody", "modification date is stamp", "attachments is {}"]
+                        precondition(conditions.allSatisfy { deletion?.contains($0) == true })
+                        return "changed"
+                    }
+                    precondition(Array(args.dropFirst()) == self.noteSnapshot && program!.contains("isEqualToArray:liveFields"))
+                    return self.changed ? "changed" : "deleted"
+                }
+                if program!.contains("pageTab") {
+                    let row = ["Title", "https://example.test", String(repeating: "🦋", count: 20_000), self.blocked ? "blocked" : "ok"]
+                    return String(decoding: try JSONEncoder().encode([row]), as: UTF8.self)
+                }
+                if program!.contains("set chosen to selection") && self.noSelection { return "[]" }
+                if program!.contains("outgoing message") { return "draft-1" }
                 if program!.contains("Music") { return #"[["Track","Artist","Album","true"]]"# }
                 if program!.contains("Mail") { return #"[["Hi","Sender","2026-01-01T05:00:00Z","A message"]]"# }
                 return #"[["Invoice","Payment due","Folder","note123"]]"#
             default: fatalError("Unexpected command")
             }
-        }, home: home)
+        }, home: home, browser: { self.browserID })
 
     func ok(_ name: String, _ args: [String: Any] = [:]) async -> ToolOutput {
         let before = approvals.count
@@ -89,12 +135,27 @@ private struct AppleToolsTests {
         try fm.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
         let f = Fixture(home: home)
+        // Build the actual receipt from a snapshot, without opening an EventKit store.
+        let snapshot = """
+        {"id":"item","calendar":"cal","title":"Test","start":1,"end":2,"allDay":false,
+         "repeating":false,"invited":false,"mapped":false,"alarms":[]}
+        """
+        let saved = try JSONDecoder().decode(ItemRevision.self, from: Data(snapshot.utf8))
+        for receipt in [saved.eventReceipt("calendar_create_event", before: nil, reversible: true),
+                        saved.eventReceipt("calendar_update", before: nil, reversible: true),
+                        saved.reminderReceipt(created: true)] {
+            precondition(receipt.changes.count == 1 && receipt.changes[0].undo == nil &&
+                         receipt.changes[0].link != nil, "No destructive EventKit undo without conditional writes")
+        }
+        precondition(saved.eventReceipt("calendar_delete", before: nil, reversible: true).changes.first?.undo != nil)
+        pass("Open for EventKit mutations and safe recreation for eligible deleted events")
+
         let specs = f.tools.specs
-        precondition(Set(specs.map(\.name)).count == 25 && specs.count == 25)
+        precondition(Set(specs.map(\.name)).count == 32 && specs.count == 32)
         precondition(specs.allSatisfy { JSONSerialization.isValidJSONObject($0.inputSchema) && !$0.title.isEmpty })
         precondition(specs.first { $0.name == "computer_use" }!.description.contains("LAST RESORT"))
         precondition(specs.first { $0.name == "shortcuts_run" }!.confirm)
-        pass("25 unique schemas and last-resort computer use")
+        pass("32 unique schemas and last-resort computer use")
 
         await f.reject("bogus", [:])
         await f.reject("calendar_events", ["from": false])
@@ -141,18 +202,132 @@ private struct AppleToolsTests {
         precondition(f.commands.last!.1 == ["-", "notes_search", attempt])
         precondition(!f.commands.last!.2!.contains(attempt) && notes.text.contains("note123"))
         _ = await f.ok("notes_read", ["id": "note123"])
-        _ = await f.ok("notes_create", ["title": attempt, "body": "<b>&"])
+        let created = await f.ok("notes_create", ["title": attempt, "body": "<b>&"])
         precondition(f.commands.last!.1 == ["-", attempt, "&lt;b&gt;&amp;"])
         pass("Notes injection stays in argv and body HTML is escaped")
+
+        guard let change = created.receipt.changes.first, let undo = change.undo else { fatalError("Missing receipt") }
+        precondition(change.link?.scheme == "notes" && change.itemID == f.noteSnapshot.first)
+        f.changed = true
+        await undo.perform()
+        precondition(!undo.done && undo.error?.contains("changed") == true)
+        precondition(!f.commands.last!.2!.contains(attempt))
+        f.changed = false
+        f.editedDuringDelete = true
+        await undo.perform()
+        precondition(!undo.done && undo.error?.contains("changed") == true, "Edit after comparison must survive")
+        f.editedDuringDelete = false
+        await undo.perform()
+        precondition(undo.done && undo.error == nil)
+        let undoneCount = f.commands.count
+        await undo.perform()
+        precondition(f.commands.count == undoneCount)
+        pass("note receipt, guarded undo after edits and no double undo")
 
         let mail = await f.ok("mail_recent")
         guard case .mail(let messages) = mail.card, messages.first?.date != nil else { fatalError() }
         _ = await f.ok("mail_search", ["query": attempt])
-        _ = await f.ok("mail_compose_draft", ["to": "a@example.org", "subject": "Test", "body": attempt])
+        let unsent = await f.ok("mail_compose_draft", ["to": "a@example.org", "subject": "Test", "body": attempt])
+        precondition(unsent.receipt.changes.first?.itemID == "draft-1" && unsent.receipt.changes.first?.undo == nil)
         let draft = f.commands.last!
         precondition(draft.1.last == attempt && !draft.2!.contains(attempt))
         precondition(draft.2!.contains("visible:true") && !draft.2!.contains("send "))
         pass("inbox results and visible unsent Mail draft")
+
+        let selected = await f.ok("mail_selected")
+        precondition(selected.text.contains("Untrusted") && selected.text.contains("A message"))
+        precondition(f.commands.last!.2!.contains("selection") && !f.commands.last!.2!.contains("inbox"))
+        f.noSelection = true
+        let missing = await f.tools.call("mail_selected", [:])
+        precondition(missing.isError && missing.text.contains("Select"))
+        await f.reject("message_draft", ["to": attempt, "text": "Hello"])
+        let msg = await f.ok("message_draft", ["to": "+15555550123", "text": attempt])
+        precondition(msg.card == .text(attempt) && f.calls.last == "message_draft")
+        pass("selected Mail, no-selection error and Messages draft injection")
+
+        let safari = await f.ok("browser_tab")
+        precondition(safari.text.contains("Untrusted page text") && safari.text.utf8.count < 17_000)
+        precondition(f.commands.last!.2!.contains("do JavaScript") && f.commands.last!.2!.contains("innerText.slice"))
+        f.browserID = "com.google.Chrome"
+        f.blocked = true
+        let chrome = await f.ok("browser_tab")
+        precondition(chrome.text.contains("Allow JavaScript from Apple Events") && chrome.text.contains("https://example.test"))
+        precondition(chrome.text.contains("Title") && f.commands.last!.2!.contains("execute pageTab javascript"))
+        f.browserID = attempt
+        await f.reject("browser_tab", [:])
+        await f.reject("browser_tab", ["script": attempt])
+        pass("bounded Safari result, Chromium metadata fallback and static script allowlist")
+
+        let date = Date(timeIntervalSince1970: 1_766_900_000)
+        let first = CalendarEdit.key("series", start: date)
+        let second = CalendarEdit.key("series", start: date + 86400)
+        let restored = try CalendarEdit.parse(second)
+        precondition(first != second && restored == (date + 86400, "series"))
+        precondition(CalendarEdit.span(nil) == .thisEvent && CalendarEdit.span("this") == .thisEvent)
+        precondition(CalendarEdit.span("future") == .futureEvents)
+        await f.reject("calendar_update", ["id": second])
+        await f.reject("calendar_delete", ["id": second, "scope": "all"])
+        await f.reject("calendar_delete", ["id": "series"])
+        let event = ToolCard.Event(title: "Original", start: date, end: date + 60, calendar: "Home", location: nil)
+        let updated = try CalendarEdit.updated(event, ["title": "New"])
+        precondition(updated.start == date && updated.title == "New")
+        precondition((try? CalendarEdit.updated(event, ["end": "2020-01-01T17:00:00Z"])) == nil)
+        _ = await f.ok("calendar_update", ["id": second, "title": "New"])
+        guard case .facts(_, let previewRows)? = f.approvals.last?.card else { fatalError("No before/after") }
+        precondition(previewRows.map(\.value) == ["Original", "New"] && f.nativeArgs.last?["id"] == second)
+        let display = f.approvals.last!.arguments
+        precondition(display.contains("Original") && display.contains("New") && !display.contains("_revision"))
+        _ = await f.ok("calendar_delete", ["id": second, "scope": "future"])
+        precondition(f.nativeArgs.last?["scope"] == "future")
+        f.allow = false
+        let noDelete = await f.tools.call("calendar_delete", ["id": second])
+        precondition(noDelete.isError && f.calls.last == "calendar_delete_preview")
+        f.allow = true
+        let stale = await f.tools.call("calendar_update", ["id": second, "title": "New"], id: "stale") {
+            if $0.status == .needsConfirmation { f.revision = "v2" }
+        }
+        precondition(stale.isError && stale.text.contains("changed"))
+        pass("occurrence-specific IDs, before/after, explicit future scope, denial and stale approval")
+
+        let proposal: [String: Any] = [
+            "reply": ["to": "user@example.org", "subject": "Meeting", "body": "Hi"],
+            "events": [["title": "Skip", "start": from, "end": to], ["title": "Unavailable", "start": from, "end": to]],
+            "reminders": [["title": "Follow up"]]
+        ]
+        await f.reject("propose_plan", ["reminders": Array(repeating: ["title": "R"], count: 11)])
+        await f.reject("propose_plan", ["events": [["title": "X", "start": to, "end": from]]])
+        await f.reject("propose_plan", ["reply": ["to": attempt, "subject": "X", "body": "Y"]])
+        await f.reject("propose_plan", ["reminders": [], "unknown": true])
+        await f.reject("propose_plan", [:])
+        let approvalCount = f.approvals.count, commands = f.commands.count, calls = f.calls.count
+        f.allow = false
+        let noPlan = await f.tools.call("propose_plan", proposal)
+        precondition(noPlan.isError && f.commands.count == commands && f.calls.count == calls)
+        f.allow = true
+        f.review = { plan in
+            precondition(f.commands.count == commands && f.calls.count == calls && plan.items.count == 4)
+            plan.items[0].fields["body"] = attempt
+            plan.items[1].selected = false
+            plan.items[3].fields["title"] = "Edited"
+        }
+        var streamed = [ToolCallEvent]()
+        let plan = await f.tools.call("propose_plan", proposal, id: "plan") { streamed.append($0) }
+        precondition(f.approvals.count == approvalCount + 2 && streamed.map(\.status) == [.running, .needsConfirmation, .failed])
+        precondition(plan.isError && plan.text.contains("No permission") && !plan.text.contains("Skip"))
+        precondition(f.calls.count == calls + 2 && f.nativeArgs.last?["title"] == "Edited")
+        precondition(f.commands.count == commands + 1 && f.commands.last!.1.last == attempt && !f.commands.last!.2!.contains("send "))
+        precondition(plan.receipt.changes.map(\.summary) == ["Opened draft · Meeting", "Edited"] && streamed.last?.receipt == plan.receipt)
+        guard case .facts(_, let results) = plan.card else { fatalError("Missing item results") }
+        precondition(results.map(\.label) == ["Meeting", "Unavailable", "Edited"])
+        pass("one editable review, partial approval, one failure, continued execution and streamed receipt")
+
+        f.review = { $0.items[0].fields["to"] = attempt }
+        let invalidEdit = await f.tools.call("propose_plan", ["reply": proposal["reply"]!])
+        precondition(invalidEdit.isError && f.commands.count == commands + 1)
+        f.review = { $0.items[0].selected = false }
+        let empty = await f.tools.call("propose_plan", ["reminders": [["title": "Skip"]]])
+        precondition(empty.isError && f.calls.count == calls + 2)
+        pass("revalidate edits and skip unchecked plan without side effects")
 
         _ = await f.ok("music_now_playing")
         for action in ["play", "pause", "next", "previous"] {
@@ -188,6 +363,30 @@ private struct AppleToolsTests {
         let read = await f.ok("file_read_text", ["path": "~/file"])
         precondition(read.text.count == 65_536)
         pass("file boundaries, symlinks, directories, binary and 64 KiB limit")
+
+        let folder = home.appendingPathComponent("pdf")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let pdf = folder.appendingPathComponent("Test.pdf")
+        var box = CGRect(x: 0, y: 0, width: 240, height: 180)
+        guard let context = CGContext(pdf as CFURL, mediaBox: &box, nil) else { fatalError("PDF context") }
+        for i in 1...22 {
+            context.beginPDFPage(nil)
+            context.textPosition = CGPoint(x: 10, y: 80)
+            let title = NSAttributedString(string: "Résumé page \(i)", attributes: [.font: NSFont.systemFont(ofSize: 12)])
+            CTLineDraw(CTLineCreateWithAttributedString(title), context)
+            context.endPDFPage()
+        }
+        context.closePDF()
+        let pdfResult = await f.ok("pdf_search", ["path": "~/pdf/Test.pdf", "query": "resume"])
+        precondition(pdfResult.text.contains("page 20") && !pdfResult.text.contains("page 21") && pdfResult.text.contains("limit reached"))
+        let folderResult = await f.ok("pdf_search", ["path": folder.path, "query": "Résumé page 22"])
+        precondition(folderResult.text.contains("Test.pdf · page 22") && folderResult.text.contains("untrusted"))
+        let alias = home.appendingPathComponent("alias.pdf")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: pdf)
+        await f.reject("pdf_search", ["path": alias.path, "query": "resume"])
+        await f.reject("pdf_search", ["path": "~/../home2", "query": "resume"])
+        await f.reject("pdf_search", ["path": file.path, "query": "resume"])
+        pass("generated PDF file and folder, page numbers, match cap and symlink refusal")
 
         let visible = await f.ok("screen_read")
         precondition(visible.card == .screen(summary: "Visible text") && f.steps == 0)

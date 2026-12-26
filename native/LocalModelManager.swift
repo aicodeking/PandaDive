@@ -154,7 +154,10 @@ final class LocalModelManager: ObservableObject {
     private func boot() async {
         // A crash restart replaces startTask; the cancelled run must not clear its successor.
         defer { if !Task.isCancelled { startTask = nil } }
-        guard let base = URL(string: url) else { state = .failed("Invalid local model URL."); return }
+        guard let base = VisionURLValidator.localServerURL(url) else {
+            state = .failed("The local model URL is not a loopback address.")
+            return
+        }
         if server == nil, await health(base) != nil {
             external = true
             state = .ready
@@ -227,7 +230,10 @@ final class LocalModelManager: ObservableObject {
 
     /// Waits until the server answers, starting it if needed.
     func ensureReady() async throws {
-        if case .ready = state, external, let base = URL(string: url), await health(base) == nil {
+        guard let base = VisionURLValidator.localServerURL(url) else {
+            throw VisionFailure.notConfigured("Local Model needs a loopback URL.")
+        }
+        if case .ready = state, external, await health(base) == nil {
             external = false
             state = .installed
         }

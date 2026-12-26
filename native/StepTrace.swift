@@ -36,6 +36,12 @@ struct StepTrace: Sendable {
         let actions: [Action]
         let waitedMs: Int // consecutive model waits so far
         let stop: String?
+        // Reflex programs and replays only; absent from older lines and plain steps.
+        var program: Int? = nil // steps in the reply or recipe
+        var ran: Int? = nil // steps that ran
+        var ended: String? = nil // why the program ended, a fixed label
+        var recipe: String? = nil
+        var firstStepMs: Int? = nil // from the request to the first step starting
     }
 
     static let maxBytes = 2_000_000
@@ -56,6 +62,7 @@ struct StepTrace: Sendable {
     static func label(_ action: VisionAction) -> String {
         switch action {
         case let .type(text, submit): (submit ? "Type and submit" : "Type") + " (\(text.count) chars)"
+        case let .appTool(name, _): "App tool " + name
         case let .tool(call): "Tool " + call.kind
         case .answer, .done: action.historyLabel
         default: clip(action.historyLabel, 80)

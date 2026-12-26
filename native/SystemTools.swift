@@ -26,34 +26,111 @@ struct SystemToolResult: Equatable, Sendable {
 
 private struct ToolError: Error { let message: String; init(_ m: String) { message = m } }
 
+struct RoutineError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+/// Apply before dispatch, independently of interactive approval preferences.
+/// The normal tool schema still validates arguments after this check.
+struct RoutinePolicy: Sendable {
+    // Allow only known read parameters. Some native executors choose read vs.
+    // write by the presence of a field (e.g. reminder ID or calendar title).
+    private static let readOnly: [String: Set<String>] = [
+        "calendar_events": ["from", "to"], "reminders_list": ["list"],
+        "contacts_search": ["query"], "notes_search": ["query"], "notes_read": ["id"],
+        "mail_recent": [], "mail_search": ["query"], "music_now_playing": [], "shortcuts_list": [],
+        "files_search": ["query"], "file_read_text": ["path"], "clipboard_read": [],
+        "system_info": [], "read_file": ["path", "offset", "limit"],
+        "glob": ["path", "pattern"], "grep": ["path", "pattern"], "list_dir": ["path"],
+        "conversation_history": ["query", "before", "limit"], "mail_selected": [],
+        "pdf_search": ["path", "query"], "browser_tab": []
+    ]
+    static let approvable: Set<String> = [
+        "calendar_create_event", "reminders_create", "reminders_complete", "notes_create",
+        "mail_compose_draft", "music_control", "shortcuts_run", "open_app", "open_url",
+        "clipboard_write", "write_file", "edit_file", "web_fetch",
+        "calendar_update", "calendar_delete", "message_draft"
+    ]
+    let allowedTools: Set<String>
+
+    init(allowedTools: Set<String> = []) {
+        self.allowedTools = allowedTools.intersection(Self.approvable)
+    }
+
+    func allows(tool: String, arguments: [String: Any] = [:]) -> Bool {
+        // Never let a payload select a different operation in a shared executor.
+        if let kind = arguments["kind"], kind as? String != tool { return false }
+        if let keys = Self.readOnly[tool] {
+            return arguments.keys.allSatisfy { $0 == "kind" || keys.contains($0) }
+        }
+        return allowedTools.contains(tool)
+    }
+
+    /// Every scheduled dispatch uses this gate, including typed calls from the
+    /// vision protocol. Interactive approvals are a separate, additional check.
+    func require(_ name: String, _ arguments: [String: Any] = [:]) throws {
+        guard allows(tool: name, arguments: arguments) else {
+            if name == "computer_use" || name == "screen_read" {
+                throw RoutineError("This scheduled routine cannot use \(name). Run it manually for screen access.")
+            }
+            throw RoutineError("This scheduled routine cannot use \(name). Review its tool permissions in Routines.")
+        }
+    }
+
+    func require(_ call: SystemToolCall) throws {
+        let data = try JSONEncoder().encode(call)
+        guard let arguments = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw RoutineError("Invalid scheduled tool arguments.")
+        }
+        try require(call.kind, arguments)
+    }
+}
+
 final class SystemTools: Sendable {
     static let kinds: Set<String> = ["shell", "applescript", "read_file", "write_file", "edit_file",
                                      "glob", "grep", "list_dir", "web_fetch", "conversation_history"]
     static let outputCap = 8000
     static let matchCap = 200
 
+    let policy: RoutinePolicy?
+    private let files: ToolFilePrivacy
     private let approve: @Sendable (SystemToolCall) async -> Bool
-    private let conversation: ConversationStore?
+    private let history: (store: ConversationStore, scope: ConversationScope)?
+
+    init(files: ToolFilePrivacy = .init(), approve: @escaping @Sendable (SystemToolCall) async -> Bool = { _ in true }) {
+        self.files = files
+        self.approve = approve
+        policy = nil
+        history = nil
+    }
 
     init(approve: @escaping @Sendable (SystemToolCall) async -> Bool = { _ in true },
-         conversation: ConversationStore? = nil) {
+         conversation: ConversationStore, scope: ConversationScope, policy: RoutinePolicy? = nil) {
+        files = ToolFilePrivacy(extra: conversation.directory)
+        self.policy = policy
         self.approve = approve
-        self.conversation = conversation
+        history = (conversation, scope)
     }
 
     func run(_ call: SystemToolCall) async -> SystemToolResult {
         guard Self.kinds.contains(call.kind) else {
             return SystemToolResult(ok: false, output: "Unknown tool kind: \(call.kind).")
         }
+        do { try policy?.require(call) }
+        catch { return SystemToolResult(ok: false, output: error.localizedDescription) }
         if call.kind == "conversation_history" { // read-only, never asks
-            guard let conversation else { return SystemToolResult(ok: false, output: "No conversation history available.") }
-            let (ok, output) = conversation.history(query: call.query, before: call.before, limit: call.limit)
+            guard let history else { return SystemToolResult(ok: false, output: "No conversation history available.") }
+            let (ok, output) = history.store.history(scope: history.scope, query: call.query, before: call.before, limit: call.limit)
             return SystemToolResult(ok: ok, output: output)
         }
         guard await approve(call) else { return SystemToolResult(ok: false, output: "Denied by user.") }
         do {
+            try Task.checkCancellation()
             let (ok, out) = try await dispatch(call)
             return SystemToolResult(ok: ok, output: Self.cap(out))
+        } catch is CancellationError {
+            return SystemToolResult(ok: false, output: "Cancelled.")
         } catch let e as ToolError {
             return SystemToolResult(ok: false, output: Self.cap(e.message))
         } catch {
@@ -77,14 +154,14 @@ final class SystemTools: Sendable {
         let timeout = min(max(c.timeout ?? 30, 1), 300)
         switch c.kind {
         case "shell":
-            return try await Self.process(["/bin/zsh", "-lc", need(c.command, "command", "shell")], timeout: timeout)
+            return try await Self.process(files.sandbox(["/bin/zsh", "-lc", need(c.command, "command", "shell")]), timeout: timeout)
         case "applescript":
-            return try await Self.process(["/usr/bin/osascript", "-e", need(c.script, "script", "applescript")], timeout: timeout)
+            return try await Self.process(files.sandbox(["/usr/bin/osascript", "-e", need(c.script, "script", "applescript")]), timeout: timeout)
         case "read_file": return (true, try readFile(c))
         case "write_file": return (true, try writeFile(c))
         case "edit_file": return (true, try editFile(c))
         case "glob": return (true, try glob(c))
-        case "grep": return try await grep(c)
+        case "grep": return try await grep(c, using: Self.ripgrep)
         case "list_dir": return (true, try listDir(c))
         default: return (true, try await webFetch(c))
         }
@@ -94,13 +171,13 @@ final class SystemTools: Sendable {
 
     private func readFile(_ c: SystemToolCall) throws -> String {
         let path = Self.expand(try need(c.path, "path", "read_file"))
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+        guard let text = try? files.text(path) else {
             throw ToolError("Cannot read \(path) (missing or not UTF-8 text).")
         }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         let start = max(c.offset ?? 0, 0), limit = max(c.limit ?? 2000, 1)
         guard start < lines.count else { return "" }
-        return lines[start..<min(start + limit, lines.count)].enumerated()
+        return lines[start..<(start + min(limit, lines.count - start))].enumerated()
             .map { String(format: "%6d\t", start + $0.offset + 1) + $0.element }.joined(separator: "\n")
     }
 
@@ -108,9 +185,7 @@ final class SystemTools: Sendable {
         let path = Self.expand(try need(c.path, "path", "write_file"))
         guard let content = c.content else { throw ToolError("write_file requires \"content\".") }
         do {
-            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
-                                                    withIntermediateDirectories: true)
-            try content.write(toFile: path, atomically: true, encoding: .utf8)
+            try files.write(content, to: path)
         } catch { throw ToolError("Cannot write \(path): \(error.localizedDescription)") }
         return "Wrote \(content.utf8.count) bytes to \(path)."
     }
@@ -119,7 +194,7 @@ final class SystemTools: Sendable {
         let path = Self.expand(try need(c.path, "path", "edit_file"))
         let old = try need(c.old, "old", "edit_file")
         guard let new = c.new else { throw ToolError("edit_file requires \"new\".") }
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+        guard let text = try? files.text(path) else {
             throw ToolError("Cannot read \(path) (missing or not UTF-8 text).")
         }
         let count = text.components(separatedBy: old).count - 1
@@ -129,7 +204,7 @@ final class SystemTools: Sendable {
         }
         let updated = c.replace_all == true ? text.replacingOccurrences(of: old, with: new)
             : text.replacingCharacters(in: text.range(of: old)!, with: new)
-        do { try updated.write(toFile: path, atomically: true, encoding: .utf8) }
+        do { try files.write(updated, to: path) }
         catch { throw ToolError("Cannot write \(path): \(error.localizedDescription)") }
         return "Replaced \(c.replace_all == true ? count : 1) occurrence(s) in \(path)."
     }
@@ -137,12 +212,19 @@ final class SystemTools: Sendable {
     private func glob(_ c: SystemToolCall) throws -> String {
         let pattern = try need(c.pattern, "pattern", "glob")
         let root = Self.expand(c.path ?? "~")
-        guard let e = FileManager.default.enumerator(atPath: root) else { throw ToolError("Cannot list \(root).") }
+        let (directory, meta) = try files.openFile(root, flags: O_RDONLY | O_DIRECTORY)
+        defer { try? directory.close() }
+        let resolved = try files.checkedPath(directory.fileDescriptor, meta)
+        guard let e = FileManager.default.enumerator(atPath: resolved) else { throw ToolError("Cannot list \(root).") }
         let short = pattern.hasPrefix("**/") ? String(pattern.dropFirst(3)) : nil
         func match(_ p: String, _ s: String) -> Bool { fnmatch(p, s, 0) == 0 }
         var hits: [String] = []
         // ponytail: fnmatch without FNM_PATHNAME, so `*` also crosses `/`; fine for agent use.
         while let rel = e.nextObject() as? String {
+            guard files.visible((resolved as NSString).appendingPathComponent(rel)) else {
+                e.skipDescendants()
+                continue
+            }
             let ok = pattern.contains("/")
                 ? match(pattern, rel) || (short.map { match($0, rel) } ?? false)
                 : match(pattern, (rel as NSString).lastPathComponent)
@@ -156,27 +238,88 @@ final class SystemTools: Sendable {
 
     private func listDir(_ c: SystemToolCall) throws -> String {
         let path = Self.expand(c.path ?? "~")
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: path) else {
+        let (directory, info) = try files.openFile(path, flags: O_RDONLY | O_DIRECTORY)
+        defer { try? directory.close() }
+        let resolved = try files.checkedPath(directory.fileDescriptor, info)
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: resolved) else {
             throw ToolError("Cannot list \(path).")
         }
-        return items.sorted().map { name -> String in
+        return items.sorted().compactMap { name -> String? in
+            guard files.visible((resolved as NSString).appendingPathComponent(name)) else { return nil }
             var dir: ObjCBool = false
             FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(name), isDirectory: &dir)
             return dir.boolValue ? name + "/" : name
         }.joined(separator: "\n")
     }
 
-    private func grep(_ c: SystemToolCall) async throws -> (Bool, String) {
+    private static var ripgrep: String? {
+        let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        return (env.split(separator: ":").map { "\($0)/rg" } + ["/opt/homebrew/bin/rg"])
+            .first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    func grep(_ c: SystemToolCall, using rg: String?) async throws -> (Bool, String) {
         let pattern = try need(c.pattern, "pattern", "grep")
         let path = Self.expand(c.path ?? "~")
         let fm = FileManager.default
-        guard fm.fileExists(atPath: path) else { throw ToolError("No such path: \(path).") }
-        let env = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        let rg = (env.split(separator: ":").map { "\($0)/rg" } + ["/opt/homebrew/bin/rg"])
-            .first { fm.isExecutableFile(atPath: $0) }
-        let argv = rg.map { [$0, "-n", "--no-heading", "--max-count", "\(Self.matchCap)", "-e", pattern, path] }
-            ?? ["/usr/bin/grep", "-rnE", "-e", pattern, path]
-        let (_, out) = try await Self.process(argv, timeout: min(max(c.timeout ?? 30, 1), 300), exitNote: false)
+        let (root, info) = try files.openFile(path)
+        defer { try? root.close() }
+        let resolved = try files.checkedPath(root.fileDescriptor, info)
+        let deadline = Date().addingTimeInterval(Double(min(max(c.timeout ?? 30, 1), 300)))
+        func remaining() throws -> Int {
+            guard deadline.timeIntervalSinceNow > 0 else { throw ToolError("Search timed out.") }
+            return Int(ceil(deadline.timeIntervalSinceNow))
+        }
+        // A recursive grep would follow hard links outside the protected roots.
+        // Let sandboxed rg discover names (respecting ignore files), then search
+        // only batches of checked descriptors, never reopening the names.
+        var batch = [(String, FileHandle)]()
+        var out = ""
+        var truncated = false
+        func flush() async throws {
+            guard !batch.isEmpty else { return }
+            defer { batch.removeAll() }
+            let argv = rg.map { [$0, "--no-config", "-nH", "--no-heading", "--max-count", "\(Self.matchCap)", "-e", pattern] }
+                ?? ["/usr/bin/grep", "-HnE", "-e", pattern]
+            let names = batch.map { "/dev/fd/\($0.1.fileDescriptor)" }
+            let (_, result) = try await Self.process(files.sandbox(argv + names), timeout: remaining(),
+                                                      exitNote: false, inherit: batch.map { $0.1 })
+            let labels = Dictionary(uniqueKeysWithValues: zip(names, batch.map(\.0)))
+            for line in result.split(separator: "\n") {
+                let prefix = line.prefix { $0 != ":" }
+                out += (labels[String(prefix)] ?? String(prefix)) + line.dropFirst(prefix.count) + "\n"
+                if out.utf8.count > Self.outputCap * 4 { break }
+            }
+        }
+        if info.st_mode & S_IFMT == S_IFREG {
+            batch.append((path, root))
+        } else if info.st_mode & S_IFMT == S_IFDIR {
+            func add(_ candidate: String) async throws -> Bool {
+                try Task.checkCancellation()
+                guard let (handle, stat) = try? files.openFile(candidate, flags: O_RDONLY | O_NOFOLLOW),
+                      stat.st_mode & S_IFMT == S_IFREG else { return true }
+                batch.append((candidate, handle))
+                if batch.count == 80 { try await flush() }
+                return out.utf8.count <= Self.outputCap * 4
+            }
+            if let rg {
+                let (_, paths) = try await Self.process(files.sandbox([rg, "--no-config", "--no-messages", "--files", "-0", resolved]),
+                                                       timeout: remaining(), exitNote: false, outputLimit: 16_777_216)
+                truncated = paths.utf8.count >= 16_777_216
+                for item in paths.split(separator: "\0", omittingEmptySubsequences: false).dropLast() {
+                    if try await !add(String(item)) { break }
+                }
+            } else if let entries = fm.enumerator(atPath: resolved) {
+                while let rel = entries.nextObject() as? String {
+                    let candidate = (resolved as NSString).appendingPathComponent(rel)
+                    guard files.visible(candidate) else { entries.skipDescendants(); continue }
+                    if try await !add(candidate) { break }
+                }
+            }
+        } else { throw ToolError("Choose a regular file or directory.") }
+        try await flush()
+        if truncated { out += "[Large directory, partial search. Try a narrower path.]" }
         let lines = out.split(separator: "\n")
         if lines.isEmpty { return (true, "No matches.") }
         let extra = lines.count > Self.matchCap ? "\n[\(lines.count) lines, showing \(Self.matchCap)]" : ""
@@ -221,7 +364,16 @@ final class SystemTools: Sendable {
         private var finished = false
         private(set) var timedOut = false
         func finish() { lock.withLock { finished = true } }
-        func set(_ p: pid_t) -> Bool { lock.withLock { pid = p; return !dead } }
+        // Stop either prevents launch or sees the published process group.
+        func launch(_ spawn: (inout pid_t) -> Int32) throws -> (pid_t, Int32) {
+            try lock.withLock {
+                guard !dead else { throw CancellationError() }
+                var child: pid_t = 0
+                let result = spawn(&child)
+                if result == 0 { pid = child }
+                return (child, result)
+            }
+        }
         func kill(timeout: Bool) {
             lock.withLock {
                 dead = true
@@ -233,12 +385,13 @@ final class SystemTools: Sendable {
     }
 
     /// Runs argv in its own process group with cwd home; kills the group on timeout or cancellation.
-    static func process(_ argv: [String], timeout: Int, exitNote: Bool = true) async throws -> (Bool, String) {
+    static func process(_ argv: [String], timeout: Int, exitNote: Bool = true,
+                        inherit: [FileHandle] = [], outputLimit: Int = 1_000_000) async throws -> (Bool, String) {
         let box = Pid()
         let result: (Int32, String) = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 DispatchQueue.global().async {
-                    do { cont.resume(returning: try spawnAndWait(argv, timeout: timeout, box: box)) }
+                    do { cont.resume(returning: try spawnAndWait(argv, timeout: timeout, box: box, inherit: inherit, outputLimit: outputLimit)) }
                     catch { cont.resume(throwing: error) }
                 }
             }
@@ -249,7 +402,7 @@ final class SystemTools: Sendable {
         return (result.0 == 0, out)
     }
 
-    private static func spawnAndWait(_ argv: [String], timeout: Int, box: Pid) throws -> (Int32, String) {
+    private static func spawnAndWait(_ argv: [String], timeout: Int, box: Pid, inherit: [FileHandle], outputLimit: Int) throws -> (Int32, String) {
         var fds: [Int32] = [0, 0]
         guard pipe(&fds) == 0 else { throw ToolError("pipe failed.") }
         var fa: posix_spawn_file_actions_t?
@@ -261,21 +414,24 @@ final class SystemTools: Sendable {
         posix_spawn_file_actions_adddup2(&fa, fds[1], 2)
         posix_spawn_file_actions_addclose(&fa, fds[0])
         posix_spawn_file_actions_addclose(&fa, fds[1])
+        for handle in inherit { posix_spawn_file_actions_addinherit_np(&fa, handle.fileDescriptor) }
         posix_spawn_file_actions_addchdir(&fa, NSHomeDirectory())
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
         posix_spawnattr_setpgroup(&attr, 0)
         let cargs = argv.map { strdup($0) } + [nil]
         defer { cargs.forEach { free($0) } }
-        var pid: pid_t = 0
-        let rc = posix_spawn(&pid, argv[0], &fa, &attr, cargs, environ)
-        close(fds[1])
-        guard rc == 0 else { close(fds[0]); throw ToolError("Cannot start \(argv[0]): \(String(cString: strerror(rc))).") }
-        if !box.set(pid) { box.kill(timeout: false) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(timeout)) { box.kill(timeout: true) }
         let handle = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
+        let (pid, rc) = try {
+            defer { close(fds[1]) }
+            return try box.launch { child in
+                posix_spawn(&child, argv[0], &fa, &attr, cargs, environ)
+            }
+        }()
+        guard rc == 0 else { throw ToolError("Cannot start \(argv[0]): \(String(cString: strerror(rc))).") }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(timeout)) { box.kill(timeout: true) }
         var data = Data()
         while let chunk = try? handle.read(upToCount: 65536), !chunk.isEmpty {
-            if data.count < 1_000_000 { data.append(chunk) } // keep draining, stop storing
+            if data.count < outputLimit { data.append(chunk) } // keep draining, stop storing
         }
         var status: Int32 = 0
         waitpid(pid, &status, 0)

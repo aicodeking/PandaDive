@@ -23,17 +23,10 @@ plutil -lint "$c/Info.plist"
 swift native/Icon.swift "$stage/PandaDive.iconset"
 iconutil -c icns "$stage/PandaDive.iconset" -o "$r/PandaDive.icns"
 export MACOSX_DEPLOYMENT_TARGET=26.0
+. ./native/app-sources.sh
 swiftc -target arm64-apple-macosx26.0 -O -warnings-as-errors -parse-as-library \
-    native/PandaDive.swift native/Panel.swift native/DiveOrb.swift native/PandaAvatar.swift native/ActivityOverlay.swift native/Voice.swift native/SpeechModels.swift native/VisionTypes.swift \
-    native/VisionClient.swift native/HarnessClient.swift native/StepTrace.swift native/ScreenDriver.swift native/ScreenInput.swift native/VisionLoop.swift \
-    native/ToolTypes.swift native/SystemTools.swift native/ConversationStore.swift native/AppleTools.swift native/MCPServer.swift native/HarnessAssistant.swift \
-    native/MarkdownView.swift native/ToolCards.swift native/HarnessPicker.swift native/AssistantSession.swift native/LocalModelManager.swift native/Updater.swift native/ShortcutRecorder.swift \
-    -o "$c/MacOS/PandaDive"
-otool -L "$c/MacOS/PandaDive" > "$stage/libraries"
-if grep -qi FoundationModels "$stage/libraries"; then
-    echo 'Unexpected FoundationModels dependency in PandaDive' >&2
-    exit 1
-fi
+    native/PandaDive.swift $app_sources -o "$c/MacOS/PandaDive"
+# Dictate Anywhere uses FoundationModels for optional on-device rewrites.
 xcrun vtool -show-build "$c/MacOS/PandaDive" | grep -Eq 'minos 26\.0$'
 # Speech helper (Parakeet via FluidAudio, Whisper via WhisperKit). It produces no resource bundles.
 swift build -c release --package-path transcriber

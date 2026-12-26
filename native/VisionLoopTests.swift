@@ -1,5 +1,16 @@
 import Foundation
 
+private struct LocalReview: LocalizedError, RecoverableError {
+    let allow: @MainActor @Sendable () -> Void
+    var errorDescription: String? { "Approve this one action?" }
+    var recoveryOptions: [String] { ["I’ve handled it, continue", "Allow once"] }
+    func attemptRecovery(optionIndex: Int) -> Bool {
+        guard optionIndex == 1 else { return false }
+        MainActor.assumeIsolated { allow() }
+        return true
+    }
+}
+
 @MainActor
 private final class Fixture: VisionClient, ScreenDriver, SettleReporting {
     enum Stage { case capture, step, perform }
@@ -17,13 +28,21 @@ private final class Fixture: VisionClient, ScreenDriver, SettleReporting {
     var tools = SystemTools()
     var settle: UInt64 = 0
     var toolOutputs: [VisionToolOutput?] = []
+    var notes: [[String]] = []
+    var directives: [Int: VisionDirective] = [:]
+    var states: [VisionRunState] = []
+    let (changes, events) = AsyncStream<VisionRunState>.makeStream()
     var trace: StepTrace?
     var clock = 0.0 // advanced by model waits only
     var settleNote: SettleNote? // reported after each perform
     private var pendingNote: SettleNote?
     lazy var loop: VisionLoop = {
         let loop = VisionLoop(client: self, driver: self, maxSteps: limit, settleDelayNanoseconds: settle,
-                              tools: tools, trace: trace)
+                              tools: tools, trace: trace, offeredTools: SystemTools.kinds)
+        loop.onStateChange = { [unowned self] state in
+            states.append(state)
+            events.yield(state)
+        }
         loop.now = { [unowned self] in clock }
         loop.sleep = { [unowned self] seconds in
             sleeps.append(seconds)
@@ -43,7 +62,13 @@ private final class Fixture: VisionClient, ScreenDriver, SettleReporting {
     var cancellations = 0
     var batches: [Int: [VisionAction]] = [:] // request index -> actions batch
     var failAction: (VisionAction, VisionFailure)?
+    var sameFrame = false
+    var beforePerform: (VisionAction) throws -> Void = { _ in }
     var onPerform: (VisionAction) -> Void = { _ in }
+    var fastStepMode = false
+    var lifecycle = [String]()
+    func beginRun(goal: String) async { lifecycle.append(goal) }
+    func endRun() async { lifecycle.append("end") }
     var warmUps = 0
     var sleeps: [Double] = [] // long-wait slices
 
@@ -69,6 +94,17 @@ private final class Fixture: VisionClient, ScreenDriver, SettleReporting {
         return task
     }
 
+    func waitForPrompt() async -> VisionRunState {
+        for await state in changes {
+            switch state {
+            case .paused, .asking: return state
+            case .finished: fatalError("Run finished before pausing")
+            default: continue
+            }
+        }
+        fatalError("No user prompt")
+    }
+
     func resumeNext() {
         pending.removeFirst().resume()
     }
@@ -86,7 +122,10 @@ private final class Fixture: VisionClient, ScreenDriver, SettleReporting {
     }
 
     func capture() async throws -> VisionObservation {
-        let n = UInt8(observations.count + 1)
+        if let tap = LiveFrameTap.current {
+            tap.detach = { self.lifecycle.append("detach") }
+        }
+        let n = UInt8(sameFrame ? 1 : observations.count + 1)
         let obs = VisionObservation(imageJPEG: Data([1, n]), thumbnailJPEG: Data([2, n]),
                                     screenWidth: 1440, screenHeight: 900,
                                     displayOriginX: -1440, displayOriginY: 0,
@@ -102,12 +141,14 @@ private final class Fixture: VisionClient, ScreenDriver, SettleReporting {
         requests.append(Request(goal: goal, latest: latest, prior: priorJPEG, history: history, step: stepNumber))
         try await checkpoint(.step)
         precondition(i < plan.count, "Unexpected model request")
-        return VisionStepResult(model: "fixture", thought: i < thoughts.count ? thoughts[i] : thought, action: plan[i],
+        return VisionStepResult(model: "fixture", thought: i < thoughts.count ? thoughts[i] : thought,
+                                directive: directives[i] ?? .action(plan[i]),
                                 quota: i < quotas.count ? quotas[i] : nil, actions: batches[i])
     }
 
     func step(goal: String, latest: VisionObservation, priorJPEG: Data?, history: [String],
-              stepNumber: Int, toolOutput: VisionToolOutput?) async throws -> VisionStepResult {
+              stepNumber: Int, toolOutput: VisionToolOutput?, userNotes: [String]) async throws -> VisionStepResult {
+        notes.append(userNotes)
         toolOutputs.append(toolOutput)
         return try await step(goal: goal, latest: latest, priorJPEG: priorJPEG, history: history, stepNumber: stepNumber)
     }
@@ -118,6 +159,7 @@ private final class Fixture: VisionClient, ScreenDriver, SettleReporting {
         let i = requests.count - 1
         let batch = batches[i].flatMap { (1...3).contains($0.count) ? $0 : nil } ?? [plan[i]]
         precondition(observation == requests.last?.latest && batch.contains(action))
+        try beforePerform(action)
         actions.append(action)
         if case .wait(let seconds) = action { clock += seconds }
         pendingNote = settleNote
@@ -291,6 +333,32 @@ private struct VisionLoopTests {
         let shell = VisionAction.tool(SystemToolCall(kind: "shell", command: "ls ~/Desktop"))
         let click = VisionAction.leftClick(x: 0.5, y: 0.5)
 
+        for tail in [read, .appTool(name: "mail_search", arguments: Data())] {
+            let unoffered = Fixture([click, .answer("ok")])
+            unoffered.batches[0] = [click, tail]
+            let loop = VisionLoop(client: unoffered, driver: unoffered)
+            do { _ = try await loop.run(goal: "test", status: { _ in }) } catch is VisionFailure {}
+            precondition(unoffered.actions.isEmpty, "Reject unoffered tools before any batch action")
+        }
+        passed("unoffered system and app tools reject the entire batch")
+
+        for action in [VisionAction.openURL("https://example.test"), .openApp("Test")] {
+            let scheduled = Fixture([action, .answer("ok")])
+            scheduled.tools = SystemTools(conversation: ConversationStore(directory: dir), scope: .init(mode: "local"),
+                                          policy: RoutinePolicy(allowedTools: ["computer_use"]))
+            do { _ = try await scheduled.run() } catch is RoutineError {}
+            precondition(scheduled.actions.isEmpty, "Screen grant must not grant open_url/open_app")
+        }
+        passed("scheduled screen actions require separate open_url and open_app grants")
+
+        let legacy = Fixture([.type(text: "echo fixture", submit: true), .answer("ok")])
+        legacy.tools = SystemTools(conversation: ConversationStore(directory: dir), scope: .init(mode: "local"),
+                                   policy: RoutinePolicy(allowedTools: ["computer_use"]))
+        do { _ = try await legacy.run() } catch is RoutineError {}
+        precondition(legacy.actions.isEmpty && legacy.observations.isEmpty && legacy.requests.isEmpty,
+                     "Saved screen permission must not allow terminal input or capture")
+        passed("legacy scheduled computer_use denied before capture")
+
         // Runs through SystemTools, never the driver; result goes to the next step only; history line.
         let pause = VisionAction.wait(seconds: 0.2)
         let reading = Fixture([read, pause, .answer("ok")])
@@ -330,7 +398,7 @@ private struct VisionLoopTests {
         try chat.append(mode: "bambooed", user: "Book Lisbon", assistant: "Booked.", status: .ok)
         let lookup = VisionAction.tool(SystemToolCall(kind: "conversation_history", query: "lisbon"))
         let remembering = Fixture([lookup, .answer("ok")])
-        remembering.tools = SystemTools(approve: { _ in false }, conversation: chat)
+        remembering.tools = SystemTools(approve: { _ in false }, conversation: chat, scope: .init(mode: "bambooed"))
         var finished: [(SystemToolCall, SystemToolResult)] = []
         remembering.loop.onTool = { finished.append(($0, $1)) }
         var looked: [DiveActivity] = []
@@ -380,6 +448,193 @@ private struct VisionLoopTests {
         }
     }
 
+    static func inputReviewTests(_ passed: (String) -> Void) async throws {
+        let pay = VisionAction.leftClick(x: 0.35, y: 0.4)
+        let answer = VisionAction.answer("done")
+        for fast in [false, true] {
+            let f = Fixture([pay, pay, answer])
+            f.sameFrame = true
+            f.fastStepMode = fast
+            f.batches[0] = [pay, .key(keys: ["return"]), .answer("stale")]
+            var allowed = false
+            f.beforePerform = { _ in
+                if allowed { allowed = false; return }
+                throw LocalReview { allowed = true }
+            }
+            let task = Task { try await f.run() }
+            let prompt = await f.waitForPrompt()
+            precondition(prompt == .asking(question: "Approve this one action?",
+                                           options: ["I’ve handled it, continue", "Allow once"]))
+            precondition(f.actions.isEmpty && f.requests.count == 1 && f.cancellations == 1)
+            f.loop.resume()
+            precondition(f.loop.state == prompt)
+            f.loop.resume(note: "Allow once")
+            f.loop.resume(note: "Allow once")
+            let again = await f.waitForPrompt()
+            precondition(again == prompt && f.actions == [pay] && !allowed)
+            precondition(f.requests.count == 2 && f.observations.count == 3)
+            f.loop.resume(note: "I’ve handled it, continue")
+            let result = try await task.value
+            precondition(result == "done" && f.actions == [pay] && !allowed)
+            precondition(f.notes == [[], [], []] && f.requests.allSatisfy { $0.prior == nil })
+            precondition(f.requests.allSatisfy { !$0.history.contains("Allow once") })
+            passed("local approval retries only once, skips stale batch and keeps choices local (fast \(fast))")
+        }
+
+        let changed = Fixture([pay, answer])
+        changed.beforePerform = { _ in throw LocalReview { fatalError("approved on a different screen") } }
+        let task = Task { try await changed.run() }
+        _ = await changed.waitForPrompt()
+        changed.loop.resume(note: "Allow once")
+        guard case .paused(let reason) = await changed.waitForPrompt(), reason.contains("screen changed")
+        else { fatalError("changed screen must discard approval") }
+        precondition(changed.actions.isEmpty && changed.requests.count == 1)
+        changed.loop.resume()
+        _ = try await task.value
+        precondition(changed.actions.isEmpty && changed.observations.count == 3 && changed.notes.last == [])
+        passed("a changed screen drops the permission before a retry")
+
+        for stop in [true, false] {
+            let f = Fixture([pay])
+            f.beforePerform = { _ in throw LocalReview { fatalError("granted after stop") } }
+            let stopped = Task { try await f.run() }
+            _ = await f.waitForPrompt()
+            if stop { f.loop.cancel() } else { stopped.cancel() }
+            try await expectCancelled(stopped)
+            f.loop.resume(note: "Allow once")
+            precondition(f.loop.state == .finished && f.actions.isEmpty && f.observations.count == 1)
+            passed("\(stop ? "stop" : "cancellation") while awaiting sensitive input cannot dispatch")
+        }
+
+        for message in ["The vision model returned an invalid step or an unsupported action.",
+                        "The CLI returned an invalid or unsafe computer action."] {
+            let f = Fixture([pay, answer])
+            f.failure = (.step, .message(message))
+            let pending = Task { try await f.run() }
+            guard case .paused = await f.waitForPrompt() else { fatalError("expected a local pause") }
+            precondition(f.actions.isEmpty && f.requests.count == 1)
+            f.failure = nil
+            f.loop.resume()
+            _ = try await pending.value
+            precondition(f.actions.isEmpty && f.requests.last?.prior == nil && f.requests.count == 2)
+            passed("unsupported provider reply pauses locally before a fresh step")
+        }
+    }
+
+    static func controlTests(_ passed: (String) -> Void) async throws {
+        let click = VisionAction.leftClick(x: 0.2, y: 0.5)
+        let answer = VisionAction.answer("fresh")
+        for stage in [Fixture.Stage.capture, .step, .perform] {
+            let f = Fixture(stage == .capture ? [answer] : [click, answer], limit: stage == .capture ? 1 : 2)
+            if stage != .capture { f.batches[0] = [click, .key(keys: ["return"]), .answer("stale")] }
+            let task = await f.startPaused(at: stage)
+            f.loop.pause()
+            f.loop.pause()
+            precondition(f.loop.state == .pausing && f.cancellations == 0)
+            f.resumeNext()
+            let prompt = await f.waitForPrompt()
+            precondition(prompt == .paused(reason: "Paused") && f.loop.state == prompt)
+            precondition(f.cancellations == 1 && f.observations.count == 1)
+            precondition(f.requests.count == (stage == .capture ? 0 : 1))
+            precondition(f.actions == (stage == .perform ? [click] : []))
+            f.loop.pause()
+            f.loop.resume(note: "  Changed tabs ")
+            f.loop.resume(note: "duplicate")
+            let result = try await task.value
+            precondition(result == "fresh" && f.observations.count == 2)
+            precondition(f.requests.last?.latest == f.observations[1] && f.requests.last?.prior == nil)
+            precondition(f.requests.last?.history.last?.contains("may have changed the screen") == true)
+            precondition(f.requests.map(\.step) == (stage == .capture ? [1] : [1, 2]))
+            precondition(f.actions == (stage == .perform ? [click] : []) && f.notes.last == ["Changed tabs"])
+            precondition(f.states == [.running, .pausing, prompt, .running, .finished])
+            passed("pause during \(stage) drops stale work, double pause/resume is safe")
+        }
+
+        let steer = Fixture([click, answer, answer])
+        let running = await steer.startPaused(at: .step)
+        for i in 1...6 { steer.loop.steer("note \(i)") }
+        steer.loop.steer("  ")
+        precondition(steer.loop.state == .running)
+        steer.resumeNext()
+        _ = try await running.value
+        precondition(steer.notes == [[], (2...6).map { "note \($0)" }])
+        precondition(steer.actions == [click] && steer.states == [.running, .finished])
+        _ = try await steer.run()
+        precondition(steer.notes.last == [])
+        passed("running steer preserves the latest five notes in order for this run only")
+
+        let ask = VisionDirective.askUser(question: "Which city?", options: ["Paris", "Kyoto"])
+        let handOff = VisionDirective.handOff(reason: "login", message: "Sign in to continue.")
+        let f = Fixture([click, click, click, answer])
+        f.directives = [1: ask, 2: handOff]
+        let task = Task { try await f.run() }
+        let question = await f.waitForPrompt()
+        precondition(question == .asking(question: "Which city?", options: ["Paris", "Kyoto"]))
+        f.loop.resume()
+        f.loop.resume(note: "   ")
+        precondition(f.loop.state == question && f.observations.count == 2 && f.requests.count == 2)
+        f.loop.resume(note: "Kyoto")
+        let prompt = await f.waitForPrompt()
+        precondition(prompt == .paused(reason: "Sign in to continue.") && f.requests.count == 3)
+        precondition(f.requests[2].history.contains { $0.contains("Which city?") })
+        precondition(f.notes[2] == ["Kyoto"] && f.requests[2].prior == nil)
+        passed("ask_user requires a nonempty answer and sends it with a fresh frame")
+        f.loop.resume()
+        let done = try await task.value
+        precondition(done == "fresh" && f.actions == [click])
+        precondition(f.notes.last == ["Kyoto"] && f.requests[3].prior == nil && f.observations.count == 4)
+        precondition(f.requests[3].history.contains { $0.contains("login") })
+        passed("hand_off pauses with its message and can resume without an answer")
+
+        for directive in [ask, handOff] {
+            for stop in [true, false] {
+                let cancelled = Fixture([click])
+                cancelled.directives[0] = directive
+                let task = Task { try await cancelled.run() }
+                _ = await cancelled.waitForPrompt()
+                if stop { cancelled.loop.cancel() } else { task.cancel() }
+                try await expectCancelled(task)
+                cancelled.loop.resume(note: "late")
+                precondition(cancelled.loop.state == .finished && cancelled.lifecycle == ["Inspect screen", "end"])
+                precondition(cancelled.requests.count == 1 && cancelled.observations.count == 1 && cancelled.actions.isEmpty)
+                passed("\(stop ? "stop" : "Task cancellation") releases \(directive == ask ? "asking" : "paused")")
+            }
+        }
+
+        let repeated = Fixture(Array(repeating: click, count: 6) + [answer])
+        repeated.onPerform = { _ in if repeated.actions.count == 4 { repeated.loop.pause() } }
+        let repeating = Task { try await repeated.run() }
+        _ = await repeated.waitForPrompt()
+        repeated.loop.resume()
+        _ = try await repeating.value
+        precondition(repeated.requests[4].prior == nil && repeated.actions.count == 6)
+        precondition(!repeated.requests[4].history.contains(LoopDetector.warning))
+        passed("resume clears prior thumbnail, repetition strikes and pending warning")
+
+        let waits = Fixture(Array(repeating: .wait(seconds: 60), count: 6) + [answer])
+        waits.loop.onActivity = { activity in
+            if waits.requests.count == 5 && activity == .waitingToLoad(seconds: 30) { waits.loop.pause() }
+        }
+        let waiting = Task { try await waits.run() }
+        _ = await waits.waitForPrompt()
+        precondition(waits.clock == 270)
+        waits.loop.resume()
+        _ = try await waiting.value
+        precondition(waits.clock == 330 && waits.requests.count == 7)
+        passed("pause interrupts countdown and resets wait budget on resume")
+
+        let limited = Fixture([click, answer], limit: 1)
+        let pending = await limited.startPaused(at: .step)
+        limited.loop.pause()
+        limited.resumeNext()
+        _ = await limited.waitForPrompt()
+        limited.loop.resume()
+        do { _ = try await pending.value; fatalError("Pause bypassed step limit") }
+        catch VisionFailure.message(let message) { precondition(message.contains("step limit")) }
+        precondition(limited.requests.count == 1 && limited.actions.isEmpty)
+        passed("a discarded reply still counts against the step limit")
+    }
+
     static func main() async throws {
         var count = 0
         func passed(_ name: String) {
@@ -390,6 +645,16 @@ private struct VisionLoopTests {
         let goal = "Find cheap flights on Google Flights"
         let summary = "The cheapest flight to Lisbon is $315 nonstop."
         let click = VisionAction.leftClick(x: 304, y: 216)
+        let fast = Fixture([click, .answer("ok")])
+        fast.fastStepMode = true
+        _ = try await fast.run(goal)
+        precondition(fast.lifecycle == [goal, "detach", "end"] && fast.requests.allSatisfy { $0.prior == nil })
+        let broken = Fixture([])
+        broken.fastStepMode = true
+        broken.failure = (.capture, .screenRecording)
+        try await broken.expectFailure(.screenRecording)
+        precondition(broken.lifecycle == ["Inspect screen", "detach", "end"])
+        passed("fast run begins, skips prior images and detaches before ending on success and failure")
         let flights = Fixture([.openURL("https://www.google.com/travel/flights?hl=en"), click,
                                .type(text: "Lisbon", submit: false), .key(keys: ["return"]),
                                .answer(" \(summary)\n")])
@@ -566,6 +831,8 @@ private struct VisionLoopTests {
         precondition(LoopDetector.same(.drag(x: 0, y: 0, toX: 1, toY: 1), .drag(x: 0.01, y: 0, toX: 1, toY: 0.99)))
         passed("LoopDetector skips waits, resets after a different step and compares kinds, text and hosts")
 
+        try await controlTests(passed)
+        try await inputReviewTests(passed)
         try await waitTests(passed)
 
         let limitError = VisionFailure.message("Reached the step limit before finishing.")
@@ -752,6 +1019,7 @@ private struct VisionLoopTests {
         }
 
         try await toolTests(passed)
+        try await ProgramRunnerTests.run(passed)
 
         print("VisionLoop: \(count) passed, 0 failed, 0 skipped, 0 filtered")
     }

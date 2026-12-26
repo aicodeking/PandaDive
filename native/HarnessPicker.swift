@@ -189,7 +189,10 @@ struct HarnessMenu: View {
             AnswerScroll(.vertical) {
                 VStack(alignment: .leading, spacing: 2) {
                     row(.bambooed, VisionProviderMode.bambooed.title, subtitle: VisionProviderMode.bambooed.benefit,
-                        best: true, selected: mode == .bambooed) { mode = .bambooed; close() }
+                        best: true, selected: mode == .bambooed) {
+                        mode = .bambooed
+                        close()
+                    }
                     HStack(spacing: 4) {
                         row(.local, VisionProviderMode.local.title, subtitle: VisionProviderMode.local.benefit,
                             selected: mode == .local) {
@@ -220,7 +223,7 @@ struct HarnessMenu: View {
                     if let row { reader.scrollTo(row) }
                 }
             }
-            .frame(width: 292).frame(maxHeight: 480)
+            .frame(width: 320).frame(maxHeight: 480)
             .glassEffect(.regular, in: .rect(cornerRadius: 18))
             .tint(palette.accent)
             .onAppear {

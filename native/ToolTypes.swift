@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 // Shared contract between AppleTools/MCPServer (producers), HarnessAssistant (runner)
 // and ToolCards/MarkdownView (renderers). Keep additive; do not rename cases.
@@ -51,6 +52,8 @@ struct ToolCallEvent: Identifiable, Equatable, Sendable {
     var summary: String? = nil    // short argument summary, e.g. "Dentist"; derived from `arguments` when nil
     var startedAt: Date? = nil
     var endedAt: Date? = nil
+    var plan: PlanReview? = nil
+    var receipt = RunReceipt()
 
     /// Chip text: Title Case verb + object, the same while running and when done.
     var chipLabel: String { label ?? Self.known[tool]?.label ?? title }
@@ -67,6 +70,10 @@ struct ToolCallEvent: Identifiable, Equatable, Sendable {
         let mail = "com.apple.mail", music = "com.apple.Music", finder = "com.apple.finder"
         let safari = "com.apple.Safari", shortcuts = "com.apple.shortcuts"
         return [
+            "browser_tab": ("Read Tab", safari), "pdf_search": ("Search PDF", "com.apple.Preview"),
+            "calendar_update": ("Update Event", iCal), "calendar_delete": ("Delete Event", iCal),
+            "mail_selected": ("Read Selection", mail), "message_draft": ("Draft Message", "com.apple.MobileSMS"),
+            "propose_plan": ("Approve Selected", nil),
             "calendar_events": ("Check Calendar", iCal), "calendar_create_event": ("Add Event", iCal),
             "reminders_list": ("Check Reminders", reminders), "reminders_create": ("Add Reminder", reminders),
             "reminders_complete": ("Complete Reminder", reminders),
@@ -100,6 +107,7 @@ struct ToolOutput: Equatable, Sendable {
     var text: String
     var card: ToolCard
     var isError = false
+    var receipt = RunReceipt()
 }
 
 /// One entry of the harness model picker.
@@ -126,5 +134,63 @@ extension [AnswerSegment] {
         if case .tools(let group)? = copy.last { copy[copy.count - 1] = .tools(group + fresh) }
         else { copy.append(.tools(fresh)) }
         return copy
+    }
+}
+
+/// Shared by copies of the pending event. The approval callback can remain a Bool.
+@MainActor @Observable
+final class PlanReview: Equatable {
+    struct Item: Identifiable, Sendable {
+        let id = UUID()
+        let tool: String
+        var fields: [String: String]
+        var selected = true
+    }
+    var items: [Item]
+    init(_ items: [Item]) { self.items = items }
+    nonisolated static func == (lhs: PlanReview, rhs: PlanReview) -> Bool { lhs === rhs }
+}
+
+/// Local to the visible run. Undo capabilities and prior values never enter MCP output.
+struct RunReceipt: Equatable, Sendable {
+    struct Change: Identifiable, Equatable, Sendable {
+        let id = UUID()
+        let tool: String
+        let itemID: String
+        let summary: String
+        let bundleID: String
+        var link: URL? = nil
+        var before: ToolCard.Event? = nil
+        var undo: Undo? = nil
+    }
+    var changes: [Change] = []
+
+    /// A single-use action shared across re-renders. Each implementation verifies
+    /// the saved revision against the live item immediately before applying its inverse.
+    @MainActor @Observable
+    final class Undo: Equatable {
+        private let action: @Sendable () async throws -> Void
+        private(set) var busy = false
+        private(set) var error: String?
+        private(set) var done = false
+
+        nonisolated init(_ action: @escaping @Sendable () async throws -> Void) {
+            self.action = action
+        }
+
+        func deny(_ message: String) { error = message }
+
+        func perform() async {
+            guard !done, !busy else { return }
+            busy = true
+            error = nil
+            defer { busy = false }
+            do {
+                try await action()
+                done = true
+            } catch { self.error = error.localizedDescription }
+        }
+
+        nonisolated static func == (lhs: Undo, rhs: Undo) -> Bool { lhs === rhs }
     }
 }

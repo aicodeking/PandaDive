@@ -7,6 +7,7 @@ extension ToolCallEvent {
     fileprivate var symbol: String {
         switch tool.split(separator: "_").first {
         case "calendar": "calendar"
+        case "propose": "checklist"
         case "reminders": "list.bullet.circle"
         case "notes": "note.text"
         case "file", "files": "folder"
@@ -471,7 +472,11 @@ struct ApprovalCard: View {
             .padding(.leading, 2)
             VStack(alignment: .leading, spacing: 0) {
                 Group {
-                    if active.tool == "calendar_create_event" { CalendarApproval(event: active, palette: palette) }
+                    if let plan = active.plan { PlanApproval(plan: plan, palette: palette) }
+                    else if ["calendar_update", "calendar_delete"].contains(active.tool), let card = active.card {
+                        CardContents(card: card, palette: palette).font(.system(size: 13)).padding(12)
+                    }
+                    else if active.tool == "calendar_create_event" { CalendarApproval(event: active, palette: palette) }
                     else { FieldsApproval(event: active, palette: palette) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -488,7 +493,11 @@ struct ApprovalCard: View {
                             .frame(minWidth: 88).padding(.horizontal, 8).frame(height: 22)
                             .background(palette.action, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(active.plan == nil ? .defaultAction : nil)
+                    .disabled(active.plan.map { plan in
+                        let selected = plan.items.filter(\.selected)
+                        return selected.isEmpty || selected.contains { $0.validationIssue != nil }
+                    } ?? false)
                 }
                 .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(palette.ink)
                 .padding(.horizontal, 8).padding(.vertical, 8)
@@ -499,6 +508,130 @@ struct ApprovalCard: View {
         .id(active.id)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Approve \(active.chipLabel)")
+    }
+}
+
+private struct PlanApproval: View {
+    @Bindable var plan: PlanReview
+    let palette: AnswerPalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Review the plan").font(.headline)
+            Text("Only checked items will be created. Mail opens a draft for you to send.")
+                .foregroundStyle(palette.secondary)
+            ForEach($plan.items) { $item in
+                Divider()
+                PlanItemEditor(item: $item, palette: palette)
+            }
+        }
+        .font(.system(size: 12)).foregroundStyle(palette.ink).padding(12)
+    }
+}
+
+private struct PlanItemEditor: View {
+    @Binding var item: PlanReview.Item
+    let palette: AnswerPalette
+
+    private var kind: String {
+        switch item.tool {
+        case "mail_compose_draft": "Reply draft"
+        case "calendar_create_event": "Calendar event"
+        default: "Reminder"
+        }
+    }
+
+    private var keys: [String] {
+        switch item.tool {
+        case "mail_compose_draft": ["to", "subject", "body"]
+        case "calendar_create_event": ["title", "start", "end", "location"]
+        default: ["title", "due", "list"]
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(kind, isOn: $item.selected).toggleStyle(.checkbox).fontWeight(.semibold)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 5) {
+                ForEach(keys, id: \.self) { key in
+                    GridRow(alignment: .firstTextBaseline) {
+                        Text(verbatim: key.capitalized).foregroundStyle(palette.secondary)
+                        field(key)
+                    }
+                }
+            }
+            .padding(.leading, 20).disabled(!item.selected).opacity(item.selected ? 1 : 0.55)
+            if item.selected, let issue = item.validationIssue {
+                Text(verbatim: issue).foregroundStyle(palette.danger).padding(.leading, 20)
+            }
+        }
+    }
+
+    @ViewBuilder private func field(_ key: String) -> some View {
+        let value = Binding<String>(get: { item.fields[key] ?? "" }, set: {
+            item.fields[key] = $0.isEmpty ? nil : $0
+        })
+        if ["start", "end", "due"].contains(key) {
+            HStack {
+                if let initial = parseDate(value.wrappedValue) {
+                    DatePicker(key.capitalized, selection: Binding(get: { parseDate(value.wrappedValue) ?? initial },
+                        set: { value.wrappedValue = $0.ISO8601Format() }), displayedComponents: [.date, .hourAndMinute])
+                        .labelsHidden().datePickerStyle(.field)
+                    if key == "due" { Button("Remove") { value.wrappedValue = "" } }
+                } else {
+                    Button("Add due date") { value.wrappedValue = Date.now.ISO8601Format() }
+                }
+            }.controlSize(.small)
+        } else {
+            TextField(key.capitalized, text: value, axis: .vertical)
+                .textFieldStyle(.roundedBorder).lineLimit(1...(key == "body" ? 10 : 3))
+        }
+    }
+}
+
+struct ReceiptCard: View {
+    let receipt: RunReceipt
+    let onUndo: (RunReceipt.Change) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = AnswerPalette(scheme: scheme)
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Changes", systemImage: "checklist").fontWeight(.semibold)
+            ForEach(receipt.changes) { change in
+                Divider()
+                HStack(spacing: 6) {
+                    if let image = AppIcon.image(change.bundleID) {
+                        Image(nsImage: image).resizable().frame(width: 15, height: 15).accessibilityHidden(true)
+                    }
+                    Text(verbatim: change.summary).lineLimit(2).help(change.summary)
+                    Spacer(minLength: 4)
+                    if change.undo?.done == true {
+                        Label("Undone", systemImage: "checkmark").foregroundStyle(palette.secondary)
+                    } else {
+                        Button("Open") { open(change) }
+                        if let undo = change.undo {
+                            Button(undo.busy ? "Checking…" : "Undo") { onUndo(change) }
+                                .disabled(undo.busy)
+                        }
+                    }
+                }
+                if let error = change.undo?.error {
+                    Text(verbatim: error).foregroundStyle(palette.danger).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+        .font(.system(size: 12)).foregroundStyle(palette.ink)
+        .padding(10).background(palette.inset, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func open(_ change: RunReceipt.Change) {
+        let workspace = NSWorkspace.shared
+        if let link = change.link, workspace.open(link) { return }
+        if let app = workspace.urlForApplication(withBundleIdentifier: change.bundleID) {
+            workspace.openApplication(at: app, configuration: .init(), completionHandler: nil)
+        }
     }
 }
 
@@ -514,7 +647,28 @@ private func parseDate(_ value: String?) -> Date? {
     return formatter.date(from: value)
 }
 
-/// Generic approval form. Always shows the submitted values unabridged.
+private struct ApprovalValue: View {
+    let value: String
+    let monospaced: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        let lines = value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let hidden = max(0, lines.count - 12)
+        let preview = hidden > 0 && !expanded ? String(value[..<lines[11].endIndex]) : value
+        Text(verbatim: preview)
+            .font(.system(size: 13, design: monospaced ? .monospaced : .default))
+            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+        if hidden > 0 {
+            Button(expanded ? "Show less" : "Show \(hidden) hidden \(hidden == 1 ? "line" : "lines")") {
+                expanded.toggle()
+            }
+            .buttonStyle(.link)
+        }
+    }
+}
+
+/// Generic approval form. Every submitted line is available before approval.
 private struct FieldsApproval: View {
     let event: ToolCallEvent
     let palette: AnswerPalette
@@ -528,10 +682,10 @@ private struct FieldsApproval: View {
                 Text(verbatim: event.arguments).font(.system(size: 12, design: .monospaced))
             }
             ForEach(keys, id: \.self) { key in
-                let long = ["body", "text", "command", "script", "content", "goal"].contains(key)
+                let long = ["body", "text", "command", "script", "content", "goal", "old", "new"].contains(key)
                 if long {
-                    Text(verbatim: fields[key] ?? "").font(.system(size: 13, design: key == "command" || key == "script" ? .monospaced : .default))
-                        .lineLimit(12).fixedSize(horizontal: false, vertical: true)
+                    if key == "old" || key == "new" { Text(verbatim: key.capitalized).font(.caption.bold()) }
+                    ApprovalValue(value: fields[key] ?? "", monospaced: ["command", "script", "content", "old", "new"].contains(key))
                 } else {
                     Text("\(Text(verbatim: key.capitalized + ":").foregroundStyle(palette.ink.opacity(0.7))) \(fields[key] ?? "")")
                         .font(.system(size: 13))
@@ -707,8 +861,12 @@ struct AnswerTimeline: View {
     let events: [ToolCallEvent]
     var onConfirm: (String, Bool) -> Void = { _, _ in }
 
+    var showReceipt = true
+    var onUndo: (RunReceipt.Change) -> Void = { _ in }
+
     var body: some View {
         let byID = Dictionary(events.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let receipt = RunReceipt(changes: events.flatMap { $0.receipt.changes })
         let entities = events.filter { $0.status == .succeeded }.flatMap { $0.card?.entityNames ?? [] }
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
@@ -720,6 +878,7 @@ struct AnswerTimeline: View {
                     if !group.isEmpty { ToolCallStack(events: group, onConfirm: onConfirm) }
                 }
             }
+            if showReceipt && !receipt.changes.isEmpty { ReceiptCard(receipt: receipt, onUndo: onUndo) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

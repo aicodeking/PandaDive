@@ -14,9 +14,27 @@ struct ConversationTurn: Codable, Equatable, Sendable {
     /// The same turn with user and assistant cut for automatic prompt context.
     var forContext: ConversationTurn {
         var copy = self
-        copy.user = String(user.prefix(ConversationStore.contextChars))
-        copy.assistant = String(assistant.prefix(ConversationStore.contextChars))
+        copy.user = String(user.unicodeScalars.prefix(ConversationStore.contextChars))
+        copy.assistant = String(assistant.unicodeScalars.prefix(ConversationStore.contextChars))
         return copy
+    }
+}
+
+/// Fixed by the app at submission. Tool arguments cannot select a mode or widen access.
+struct ConversationScope: Sendable {
+    let mode: String
+    let shareChats: Bool
+
+    init(mode: String, shareChats: Bool = false) {
+        self.mode = mode
+        self.shareChats = shareChats
+    }
+
+    func allows(_ turn: ConversationTurn) -> Bool {
+        if turn.mode == mode { return true }
+        guard shareChats, mode == "local" || mode == "bambooed" || mode == "harness" else { return false }
+        // Only known cloud modes can be shared. Local stays local even with sharing on.
+        return turn.mode == "bambooed" || turn.mode == "harness"
     }
 }
 
@@ -39,8 +57,10 @@ final class ConversationStore: @unchecked Sendable {
     /// Every stored turn, oldest first. Unreadable lines are skipped.
     func turns() -> [ConversationTurn] { lock.withLock { load() } }
 
-    /// The last 10 turns, oldest first, each cut to 2000 chars per side.
-    func recent() -> [ConversationTurn] { turns().suffix(Self.contextTurns).map(\.forContext) }
+    /// The last 10 visible turns, oldest first, each cut to 2000 Unicode scalars per side.
+    func recent(scope: ConversationScope) -> [ConversationTurn] {
+        turns().filter(scope.allows).suffix(Self.contextTurns).map(\.forContext)
+    }
 
     @discardableResult
     func append(mode: String, user: String, assistant: String, status: ConversationTurn.Status,
@@ -81,10 +101,10 @@ final class ConversationStore: @unchecked Sendable {
     /// The conversation_history tool. Without a query: turns before `before` (default: the oldest
     /// auto-included turn). With a query: case-insensitive substring over user and assistant.
     /// Newest first, at most `limit` (1-20, default 10), output at most 8000 chars.
-    func history(query: String?, before: Int?, limit: Int?) -> (ok: Bool, output: String) {
+    func history(scope: ConversationScope, query: String?, before: Int?, limit: Int?) -> (ok: Bool, output: String) {
         let query = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard query.count <= Self.queryCap else { return (false, "query must be at most \(Self.queryCap) characters.") }
-        let all = turns()
+        let all = turns().filter(scope.allows)
         let limit = min(Self.maxLimit, max(1, limit ?? Self.contextTurns))
         let cutoff = before ?? (query.isEmpty ? all.suffix(Self.contextTurns).first?.id ?? 1 : Int.max)
         let found = all.reversed().filter { turn in
@@ -94,7 +114,7 @@ final class ConversationStore: @unchecked Sendable {
         guard !found.isEmpty else { return (true, Self.empty) }
         let text = found.map { "#\($0.id) \($0.time) [\($0.status.rawValue)]\nUser: \($0.user)\nPandaDive: \($0.assistant)" }
             .joined(separator: "\n\n")
-        return (true, String(text.prefix(Self.outputCap)))
+        return (true, String(text.unicodeScalars.prefix(Self.outputCap)))
     }
 
     private func load() -> [ConversationTurn] {

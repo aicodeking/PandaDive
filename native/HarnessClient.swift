@@ -516,8 +516,23 @@ private final class HarnessACP {
     }
 }
 
+extension HarnessKind {
+    // CLI-native tools do not pass through PandaDive's server. Keep the chat
+    // and nested screenshot invocations on the same restricted configurations.
+    func checkScheduledSupport() throws {
+        guard self == .claude || self == .codex else {
+            throw RoutineError("\(displayName) cannot enforce scheduled tool permissions. Run manually or select Claude Code or Codex.")
+        }
+    }
+
+    static let restrictedClaude = ["--restricted", "--disable-slash-commands", "--strict-mcp-config"]
+    static let restrictedCodex = ["--ignore-user-config", "-s", "read-only",
+                                  "--disable", "shell_tool", "--disable", "hooks", "--disable", "plugins"]
+}
+
 @MainActor
 final class CLIVisionClient: VisionClient {
+    var scheduled = false
     private let settings: VisionSettings
     private let discovery: HarnessDiscovery
     private let runner: HarnessProcessRunner
@@ -559,6 +574,7 @@ final class CLIVisionClient: VisionClient {
     private func invoke(_ prompt: HarnessPrompt?) async throws -> String {
         try Task.checkCancellation()
         let kind = settings.harnessKind
+        if scheduled { try kind.checkScheduledSupport() }
         guard let path = discovery.status(for: kind).executablePath else {
             throw VisionFailure.notConfigured("Install \(kind.displayName) (\(kind.executableName)) to use this provider.")
         }
@@ -587,12 +603,12 @@ final class CLIVisionClient: VisionClient {
                                                       directory: directory, path: searchPath, timeout: 5))
         }
         return try await Self.oneShot(kind: kind, model: settings.harnessModel, path: path, directory: directory,
-                                      searchPath: searchPath, prompt: prompt, runner: runner)
+                                      searchPath: searchPath, prompt: prompt, scheduled: scheduled, runner: runner)
     }
 
     // Keep Vision recognition and image writes off the main actor.
     private nonisolated static func oneShot(kind: HarnessKind, model: String, path: String, directory: URL,
-                                            searchPath: String, prompt: HarnessPrompt,
+                                            searchPath: String, prompt: HarnessPrompt, scheduled: Bool,
                                             runner: HarnessProcessRunner) async throws -> String {
         try Task.checkCancellation()
         let image = directory.appendingPathComponent("img.jpg")
@@ -608,12 +624,13 @@ final class CLIVisionClient: VisionClient {
         switch kind {
         case .codex:
             let text = try prompt.text(image: "attached screenshot", includeOCR: false)
-            arguments = ["exec", "-i", image.path, "--ephemeral", "--skip-git-repo-check",
-                         "-s", "read-only", "-o", output.path] + options + [text]
+            arguments = ["exec", "-i", image.path, "--ephemeral", "--skip-git-repo-check"]
+                 + (scheduled ? HarnessKind.restrictedCodex : ["-s", "read-only"]) + ["-o", output.path] + options + [text]
         case .claude:
             let text = try prompt.text(image: "Read only \(image.path)", includeOCR: true)
             arguments = ["-p", "--no-session-persistence", "--output-format", "text", "--tools", "Read",
-                         "--allowedTools", "Read", "--add-dir", directory.path] + options + [text]
+                         "--allowedTools", "Read", "--add-dir", directory.path]
+                + (scheduled ? HarnessKind.restrictedClaude + ["--permission-mode", "dontAsk"] : []) + options + [text]
         case .opencode:
             let text = try prompt.text(image: "attached screenshot", includeOCR: false)
             arguments = ["run", "-f", image.path] + options + [text]

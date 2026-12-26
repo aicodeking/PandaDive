@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import ImageIO
 import ScreenCaptureKit
+import Synchronization
 
 @main
 @MainActor
@@ -16,6 +17,23 @@ enum ScreenDriverTests {
             failed += 1
             print("FAIL line \(line) \(description)")
         }
+    }
+
+    private static let display = CGRect(x: -640, y: 120, width: 640, height: 360)
+    private static let editor = ScreenWindow(pid: 1, bundleID: "test.editor", bounds: display, title: "Public")
+    private static let secret = ScreenWindow(pid: 2, bundleID: "com.apple.MobileSMS",
+                                             bounds: CGRect(x: -560, y: 150, width: 160, height: 120),
+                                             title: "Secret conversation")
+    private static let offline = source([editor])
+    private static func source(_ windows: [ScreenWindow], policy: ScreenPrivacy = ScreenPrivacy()) -> ScreenPrivacySource {
+        ScreenPrivacySource(policy: { policy }, windows: { windows }, frontmost: {
+            windows.first.map { ScreenFrontApp(pid: $0.pid, bundleID: $0.bundleID, name: "Front") }
+        })
+    }
+
+    private static func protection(_ source: ScreenPrivacySource, local: Bool = false) -> ScreenFramePrivacy {
+        ScreenFramePrivacy(source: source, local: local, bounds: display,
+                           policy: source.policy().effective(local: local), excluded: [])
     }
 
     private static func coordinates() {
@@ -185,7 +203,7 @@ enum ScreenDriverTests {
                                        screenHeight: 1, displayOriginX: 0, displayOriginY: 0,
                                        activeApp: "", windowTitle: "")
         var events: [CGEvent] = []
-        let driver = MacScreenDriver(inputIdle: { true }, dispatch: { event, release in
+        let driver = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { event, release in
             events.append(event)
             if let release { events.append(release) }
         })
@@ -214,7 +232,7 @@ enum ScreenDriverTests {
 
         var cancel: () -> Void = {}
         var posted = 0
-        let interrupted = MacScreenDriver(inputIdle: { true }, dispatch: { event, _ in
+        let interrupted = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { event, _ in
             posted += 1
             if event.getIntegerValueField(.keyboardEventKeycode) == 36 { cancel() }
         })
@@ -258,7 +276,7 @@ enum ScreenDriverTests {
                                        activeApp: "", windowTitle: "")
         let held = VisionFailure.message("Release modifier keys and mouse buttons before continuing.")
         func driver(_ hid: FakeHID, idle: (() -> Bool)? = nil, onSleep: (() -> Void)? = nil) -> MacScreenDriver {
-            let driver = MacScreenDriver(inputIdle: idle ?? { hid.idle }, dispatch: hid.record)
+            let driver = MacScreenDriver(privacy: offline, inputIdle: idle ?? { hid.idle }, dispatch: hid.record)
             driver.preflightAccessibility = { true }
             driver.now = { hid.clock }
             driver.sleepUntil = { _ in
@@ -397,7 +415,7 @@ enum ScreenDriverTests {
         for (action, point, types) in cases {
             var events: [CGEvent] = []
             var cues: [CGPoint] = []
-            let driver = MacScreenDriver(inputIdle: { true }, dispatch: { event, release in
+            let driver = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { event, release in
                 events.append(event)
                 if let release { events.append(release) }
             })
@@ -419,7 +437,7 @@ enum ScreenDriverTests {
         // The guard runs once per action: our own first click must not block the second.
         var dispatched = 0
         var guardChecks = 0
-        let once = MacScreenDriver(inputIdle: { guardChecks += 1; return dispatched == 0 },
+        let once = MacScreenDriver(privacy: offline, inputIdle: { guardChecks += 1; return dispatched == 0 },
                                    dispatch: { _, _ in dispatched += 1 })
         once.preflightAccessibility = { true }
         do {
@@ -428,7 +446,7 @@ enum ScreenDriverTests {
         } catch { check(false, "own click tripped the guard: \(error)") }
 
         var cancel: () -> Void = {}
-        let interrupted = MacScreenDriver(inputIdle: { true }, dispatch: { _, release in
+        let interrupted = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { _, release in
             if release != nil { cancel() }
         })
         cancel = { [weak interrupted] in interrupted?.cancel() }
@@ -469,7 +487,7 @@ enum ScreenDriverTests {
                                        activeApp: "", windowTitle: "")
         var events: [CGEvent] = []
         var cues: [CGPoint] = []
-        let driver = MacScreenDriver(inputIdle: { true }, dispatch: { event, release in
+        let driver = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { event, release in
             events.append(event)
             if let release { events.append(release) }
         })
@@ -498,7 +516,7 @@ enum ScreenDriverTests {
                   "validate both ends before any event")
         }
 
-        let held = MacScreenDriver(inputIdle: { false }, dispatch: { _, _ in check(false, "held input must block drag") })
+        let held = MacScreenDriver(privacy: offline, inputIdle: { false }, dispatch: { _, _ in check(false, "held input must block drag") })
         held.preflightAccessibility = { true }
         var heldClock = 0.0
         held.now = { heldClock }
@@ -513,7 +531,7 @@ enum ScreenDriverTests {
 
         var interrupted: [CGEventType] = []
         var cancel: () -> Void = {}
-        let cancelled = MacScreenDriver(inputIdle: { true }, dispatch: { event, _ in
+        let cancelled = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { event, _ in
             interrupted.append(event.type)
             if event.type == .leftMouseDragged { cancel() }
         })
@@ -538,7 +556,7 @@ enum ScreenDriverTests {
         var events: [CGEvent] = []
         var cues: [CGPoint] = []
         var gaps: [ContinuousClock.Instant] = []
-        let driver = MacScreenDriver(inputIdle: { true }, dispatch: { event, release in
+        let driver = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { event, release in
             events.append(event)
             if let release { events.append(release) }
         })
@@ -624,7 +642,7 @@ enum ScreenDriverTests {
 
         // Held user input blocks every new mouse action before any event.
         for action in [VisionAction.tripleClick(x: 0.5, y: 0.5), .middleClick(x: 0.5, y: 0.5), .move(x: 0.5, y: 0.5)] {
-            let busy = MacScreenDriver(inputIdle: { false }, dispatch: { _, _ in check(false, "held input must block") })
+            let busy = MacScreenDriver(privacy: offline, inputIdle: { false }, dispatch: { _, _ in check(false, "held input must block") })
             busy.preflightAccessibility = { true }
             var clock = 0.0
             busy.now = { clock }
@@ -638,7 +656,7 @@ enum ScreenDriverTests {
         // Cancelling mid-drag still releases the button and the held modifier.
         var cancelledEvents: [CGEventType] = []
         var stop: () -> Void = {}
-        let cancelled = MacScreenDriver(inputIdle: { true }, dispatch: { event, _ in
+        let cancelled = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { event, _ in
             cancelledEvents.append(event.type)
             if event.type == .leftMouseDragged { stop() }
         })
@@ -654,6 +672,398 @@ enum ScreenDriverTests {
         }
     }
 
+    private static func privacyPolicy() throws {
+        let suite = "ScreenDriverTests." + UUID().uuidString
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        var policy = ScreenPrivacy.load(from: store)
+        for id in ["com.apple.MobileSMS", "com.apple.Passwords", "com.apple.keychainaccess",
+                   "com.1password.1password", "com.bitwarden.desktop", "org.keepassxc.keepassxc"] {
+            check(policy.blocks(id), "private by default: \(id)")
+        }
+        check(policy.effective(local: true).blocks(secret), "local protected by default")
+        policy.exemptLocal = true
+        check(!policy.effective(local: true).blocks(secret) && policy.effective(local: false).blocks(secret),
+              "local exemption never applies to cloud")
+        policy.blocked.remove(secret.bundleID!)
+        check(!policy.blocks(secret), "defaults editable")
+        policy.onlySelected = true
+        policy.allowed = ["test.editor", "com.apple.Safari"]
+        policy.titleWords = ["My Credit Union"]
+        policy.save(to: store)
+        check(ScreenPrivacy.load(from: store) == policy, "both lists, title words and exemption persist")
+        check(!policy.blocks(editor) && policy.blocks(secret) && policy.blocks(nil), "only selected apps")
+        var browser = ScreenWindow(pid: 3, bundleID: "com.apple.Safari", bounds: display, title: "News")
+        check(!policy.blocks(browser), "other browser title passes")
+        browser.title = "Login — MY credit union"
+        check(policy.blocks(browser), "title match overrides allow list")
+        let list = try source([browser], policy: policy).snapshot(local: false)
+        let app = ScreenFrontApp(pid: 3, bundleID: browser.bundleID, name: "Safari")
+        check(list.metadata(app, on: display) == ("", ""), "hide private browser app and title")
+        check((try? list.requirePublic(focus: app)) == nil, "private tab refuses keyboard")
+        browser.title = nil
+        check(policy.blocks(browser), "missing browser title fails closed")
+        store.set(Data([0]), forKey: ScreenPrivacy.key)
+        check(ScreenPrivacy.load(from: store).blocks(editor), "corrupt preferences fail closed")
+        let point = CGPoint(x: -500, y: 200)
+        let covered = try source([editor, secret]).snapshot(local: false)
+        let uncovered = try source([secret, editor]).snapshot(local: false)
+        check((try? covered.requirePublic(at: point)) != nil, "public window receives pointer above a private window")
+        check((try? uncovered.requirePublic(at: point)) == nil, "front private window intercepts pointer")
+        check((try? uncovered.requirePublic(at: CGPoint(x: -30, y: 250))) != nil, "outside private region")
+    }
+
+    private static func whiteImage(_ width: Int, _ height: Int) -> CGImage {
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue |
+                                    CGBitmapInfo.byteOrder32Little.rawValue)!
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()!
+    }
+
+    private static func privacyImages() throws {
+        let raw = whiteImage(1280, 720) // 2x, on a display left of and below the main display
+        let fake = source([secret, editor])
+        let driver = MacScreenDriver(privacy: fake, inputIdle: { true }, dispatch: { _, _ in })
+        func verify(_ jpeg: Data, _ label: String) {
+            guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  let cells = ScreenGuard.signature(image) else { check(false, "decode " + label); return }
+            check(cells[4 * 32 + 8] < 5 && cells[13 * 32 + 8] > 250 && cells[4 * 32 + 25] > 250,
+                  label + " masks the private window at the correct scale and origin")
+        }
+        let still = try driver.observation(raw, privacy: protection(fake))
+        verify(still.imageJPEG, "still")
+        verify(still.thumbnailJPEG, "prior thumbnail")
+        check(still.activeApp.isEmpty && still.windowTitle.isEmpty, "redact observation metadata")
+        check(still.displayOriginX == -640 && still.displayOriginY == 120 && still.screenWidth == 640 &&
+              still.screenHeight == 360 && still.jpegWidth == 1280 && still.jpegHeight == 720, "preserve Retina mapping")
+        let closing = try driver.observation(raw, privacy: protection(offline), before: [secret.bounds])
+        verify(closing.imageJPEG, "private window closed during screenshot")
+        let moved = secret.bounds.offsetBy(dx: 300, dy: 0)
+        let span = ScreenFramePrivacy.transition(from: [secret.bounds], to: [moved])
+        check(span == [secret.bounds.union(moved)], "moving private window covered between snapshots")
+        let browser = ScreenWindow(pid: 3, bundleID: "org.mozilla.firefox", bounds: secret.bounds, title: "BANK login")
+        let privateTab = try driver.observation(raw, privacy: protection(source([browser, editor])))
+        verify(privateTab.imageJPEG, "browser title rule")
+        check(privateTab.activeApp.isEmpty && privateTab.windowTitle.isEmpty, "browser metadata hidden")
+        let unselected = ScreenWindow(pid: 4, bundleID: "test.mail", bounds: secret.bounds)
+        let onlyEditor = ScreenPrivacy(onlySelected: true, allowed: ["test.editor"])
+        let restricted = protection(source([unselected, editor], policy: onlyEditor))
+        verify(try driver.observation(raw, privacy: restricted).imageJPEG, "only-these mode")
+        let exemption = source([secret, editor], policy: ScreenPrivacy(exemptLocal: true))
+        let exemptLocal = try driver.observation(raw, privacy: protection(exemption, local: true))
+        check(exemptLocal.windowTitle == secret.title, "local exemption permits metadata")
+        verify(try driver.observation(raw, privacy: protection(exemption)).imageJPEG, "cloud ignores Local exemption")
+        let plain = try driver.observation(raw, privacy: protection(offline))
+        check(plain.imageJPEG == exemptLocal.imageJPEG, "local exemption permits image")
+        check(plain.activeApp == "Front" && plain.windowTitle == "Public", "public metadata preserved")
+        let overlap = ScreenFramePrivacy(source: source([editor, secret]), local: false, bounds: display,
+                                         policy: ScreenPrivacy(), excluded: [secret.pid])
+        let composed = try driver.observation(raw, privacy: overlap)
+        check(composed.imageJPEG == plain.imageJPEG, "source-excluded window cannot obscure foreground editor")
+        let other = ScreenWindow(pid: 4, bundleID: secret.bundleID, bounds: .init(x: 10, y: 0, width: 100, height: 300))
+        let clipped = ScreenWindow(pid: 5, bundleID: secret.bundleID, bounds: .init(x: -20, y: 100, width: 40, height: 60))
+        let multi = protection(source([other, clipped]))
+        let clips = try multi.masks(multi.snapshot())
+        check(clips == [CGRect(x: -20, y: 120, width: 20, height: 40)], "clip straddling window and skip other display")
+
+        let rows = Mutex<[ScreenWindow]?>([editor])
+        let sent = Mutex<[Data]>([])
+        var changing = fake
+        changing.windows = { rows.withLock { $0 } }
+        let guardFrame = protection(changing)
+        let cache = try FrameCache(privacy: guardFrame)
+        cache.setHandler { jpeg, _, _ in sent.withLock { $0.append(jpeg) } }
+        rows.withLock { $0 = [secret, editor] } // appeared after filter setup
+        cache.accept(raw, time: 1, arrived: 1)
+        verify(sent.withLock { $0.first ?? Data() }, "live tap after late window")
+        guard let cached = cache.newest else { check(false, "missing cached frame"); return }
+        check(cached.signature[4 * 32 + 8] < 5, "masked before settle detector")
+        rows.withLock { $0 = [editor] }
+        let confirmation = try driver.observation(cached.image, privacy: guardFrame)
+        verify(confirmation.imageJPEG, "cached confirmation after private window closed")
+        cache.accept(raw, time: 2, arrived: 2)
+        verify(sent.withLock { $0.last ?? Data() }, "previous private bounds protected during transition")
+        cache.accept(raw, time: 1.9, arrived: 2.2)
+        verify(sent.withLock { $0.last ?? Data() }, "queued frame predating closure stays masked")
+        cache.accept(raw, time: 3, arrived: 3)
+        check(cache.newest?.signature[4 * 32 + 8] == 255, "release mask once queue has drained")
+        rows.withLock { $0 = [secret, editor] }
+        let settled = try driver.observation(cache.newest!.image, privacy: guardFrame)
+        verify(settled.imageJPEG, "settled frame rechecked on delivery")
+        rows.withLock { $0 = nil }
+        cache.accept(raw, time: 4, arrived: 4)
+        check(cache.failed && cache.newest == nil && sent.withLock { $0.count } == 4,
+              "missing window list drops cached and live frames")
+        check((try? driver.observation(raw, privacy: guardFrame)) == nil, "missing list stops still and thumbnail")
+        check((try? protection(source([])).snapshot()) == nil, "empty list fails closed")
+        var changed = guardFrame.source
+        changed.policy = { ScreenPrivacy(onlySelected: true) }
+        changed.windows = offline.windows
+        let stale = ScreenFramePrivacy(source: changed, local: false, bounds: display, policy: ScreenPrivacy(), excluded: [])
+        check((try? driver.observation(raw, privacy: stale)) == nil, "never deliver old frame after settings change")
+    }
+
+    private static func privacyInput() async throws {
+        let fake = source([secret, editor])
+        let hid = FakeHID()
+        let driver = MacScreenDriver(privacy: fake, inputIdle: { true }, dispatch: hid.record)
+        driver.preflightAccessibility = { true }
+        driver.onLiveFrame = { _, _, _ in }
+        let screen = VisionObservation(imageJPEG: Data(), thumbnailJPEG: Data(), screenWidth: 640,
+                                       screenHeight: 360, displayOriginX: -640, displayOriginY: 120,
+                                       activeApp: "", windowTitle: "")
+        let actions: [VisionAction] = [.leftClick(x: 0.25, y: 0.25), .rightClick(x: 0.25, y: 0.25),
+            .type(text: "test", submit: true), .key(keys: ["return"]), .scroll(x: 0.25, y: 0.25, dy: 1),
+            .drag(x: 0.9, y: 0.9, toX: 0.25, toY: 0.25), .drag(x: 0.25, y: 0.25, toX: 0.9, toY: 0.9),
+            .drag(x: 0, y: 0.25, toX: 0.9, toY: 0.25)]
+        for action in actions {
+            do {
+                try await driver.perform(action, on: screen)
+                check(false, "private input accepted")
+            } catch {
+                check(error as? VisionFailure == .message("That window is private. Ask the user to do this step.")
+                      && hid.events.isEmpty, "refuse private input before posting events: \(action.historyLabel)")
+            }
+        }
+        let focus = Mutex(editor)
+        var typing = source([editor, secret])
+        typing.frontmost = {
+            let window = focus.withLock { $0 }
+            return ScreenFrontApp(pid: window.pid, bundleID: window.bundleID, name: "Focused")
+        }
+        let typed = FakeHID()
+        let writer = MacScreenDriver(privacy: typing, inputIdle: { true }, dispatch: { event, up in
+            typed.record(event, up)
+            focus.withLock { $0 = secret }
+        })
+        writer.preflightAccessibility = { true }
+        do {
+            try await writer.perform(.type(text: String(repeating: "a", count: 21), submit: true), on: screen)
+            check(false, "focus changed during typing")
+        } catch {
+            check(error as? VisionFailure == ScreenWindows.refusal && typed.events.count == 2,
+                  "focus change blocks next text chunk and submit")
+        }
+        let rows = Mutex<[ScreenWindow]?>(nil)
+        var changing = offline
+        changing.windows = { rows.withLock { $0 } }
+        let guarded = MacScreenDriver(privacy: changing, inputIdle: { true }, dispatch: hid.record)
+        guarded.preflightAccessibility = { true }
+        guarded.onLiveFrame = { _, _, _ in }
+        do {
+            try await guarded.perform(.leftClick(x: 0.25, y: 0.25), on: screen)
+            check(false, "input without window list accepted")
+        } catch { check(error as? VisionFailure == ScreenWindows.unavailable && hid.events.isEmpty, "fail closed on input") }
+        rows.withLock { $0 = [editor] }
+        guarded.sleepUntil = { _ in rows.withLock { $0 = [secret, editor] } }
+        do {
+            try await guarded.perform(.drag(x: 0.5, y: 0.25, toX: 0.25, toY: 0.25), on: screen)
+            check(false, "late private drag accepted")
+        } catch {
+            check(error as? VisionFailure == ScreenWindows.refusal && hid.idle && hid.events.last?.type == .leftMouseUp &&
+                  !hid.events.contains { secret.bounds.contains($0.location) }, "abort drag and release at last safe point")
+        }
+    }
+
+    private static func sensitiveInput() async throws {
+        let screen = VisionObservation(imageJPEG: Data([1]), thumbnailJPEG: Data([2]), screenWidth: 640,
+                                       screenHeight: 360, displayOriginX: -640, displayOriginY: 120,
+                                       activeApp: "Editor", windowTitle: "Public")
+        let click = VisionAction.leftClick(x: 0.5, y: 0.5)
+        let text = VisionAction.type(text: "example", submit: false)
+        let hid = FakeHID()
+        let driver = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: hid.record)
+        driver.preflightAccessibility = { true }
+        driver.onLiveFrame = { _, _, _ in }
+        driver.sleepUntil = { _ in }
+        driver.now = { hid.clock }
+        var target = InputTarget(id: 1, secure: true)
+        var hits: [CGPoint?] = []
+        driver.inputTarget = { pid, point, _ in
+            precondition(pid == editor.pid)
+            hits.append(point)
+            return target
+        }
+        @discardableResult func blocked(_ action: VisionAction, _ reason: String) async throws -> InputHandoff {
+            let count = hid.events.count
+            do {
+                try await driver.perform(action, on: screen)
+                fatalError("sensitive action was sent")
+            } catch let handoff as InputHandoff {
+                check(handoff.reason.contains(reason) && hid.events.count == count,
+                      "no input before local review for \(reason)")
+                return handoff
+            }
+        }
+        let secure = try await blocked(text, "secure")
+        check(hits.count == 1 && hits[0] == nil && !secure.reason.contains("example"), "focus lookup hides typed text")
+        try await blocked(.key(keys: ["a"]), "secure")
+        try await blocked(.key(keys: ["cmd", "v"]), "secure")
+        driver.isLocal = true
+        try await blocked(text, "secure")
+        driver.isLocal = false
+        target = InputTarget()
+        for value in ["4000000000006", "4111 1111 1111 1111", "3782-822463-10005",
+                      "card 4000000000000000006.", "41111111\u{01}11111111"] {
+            let blocked = try await blocked(.type(text: value, submit: false), "card number")
+            check(blocked.recoveryOptions.isEmpty && !blocked.reason.contains(value),
+                  "card without target identity requires takeover")
+        }
+        target = InputTarget(id: 3, labels: ["Order number"])
+        for value in ["400000000002", "40000000000000000002", "Order 4111111111111112", "Order 12345678"] {
+            check(!InputReview.containsCard(value), "length or checksum excludes \(value)")
+            try await driver.perform(.type(text: value, submit: false), on: screen)
+        }
+        for name in ["CVV", "CVC2", "Card security code", "Security code (3 digits)", "CID"] {
+            target = InputTarget(id: 2, labels: [name])
+            try await blocked(.type(text: "123", submit: false), "security code")
+            try await blocked(.type(text: "4321", submit: false), "security code")
+            try await blocked(text, "security code")
+        }
+        for name in ["Card number", "Credit card #", "Debit card no.", "cc-number"] {
+            target = InputTarget(id: 2, labels: [name])
+            try await blocked(.type(text: "4111", submit: false), "card number")
+            try await blocked(text, "card number")
+            try await blocked(.key(keys: ["1"]), "card number")
+        }
+        target = InputTarget(id: 3, labels: ["Order number"])
+        try await driver.perform(.type(text: "123", submit: false), on: screen)
+        check(hid.events.last?.type == .keyUp, "three digits outside a card security field are ordinary input")
+
+        for name in ["Pay", "Place order", "BUY NOW", "Confirm payment", "Transfer", " Pay $19.95 "] {
+            target = InputTarget(id: 4, labels: ["", name])
+            try await blocked(click, "payment")
+            check(hits.last! == CGPoint(x: -320, y: 300), "global AX point for payment control")
+        }
+        try await blocked(.doubleClick(x: 0.5, y: 0.5), "payment")
+        try await blocked(.key(keys: ["space"]), "payment")
+        try await blocked(.key(keys: ["enter"]), "payment")
+        for name in ["Payment settings", "Display", "Order number", "Transfer history", "Search", "Next", "Add to basket"] {
+            target = InputTarget(id: 4, labels: [name])
+            let count = hid.events.count
+            try await driver.perform(click, on: screen)
+            check(hid.events.count == count + 3, "ordinary click proceeds for \(name)")
+        }
+        driver.inputTarget = { _, _, _ in
+            hid.clock += InputTarget.budget
+            return InputTarget()
+        }
+        let before = hid.clock
+        try await driver.perform(click, on: screen)
+        check(hid.events.last?.type == .leftMouseUp && hid.clock - before <= 0.024,
+              "simulated AX timeout does not block ordinary clicks")
+        try await driver.perform(text, on: screen)
+        try await driver.perform(.type(text: "12", submit: false), on: screen)
+        check(hid.events.last?.type == .keyUp, "ordinary text and two digits survive empty AX metadata")
+        for partial in [InputTarget(), InputTarget(id: 5), InputTarget(labels: [""]) ] {
+            driver.inputTarget = { _, _, _ in partial }
+            for digits in ["123", "4 1-11", " 12–3 ", "４５６"] {
+                try await blocked(.type(text: digits, submit: false), "unidentified")
+            }
+        }
+        driver.inputTarget = { _, _, _ in target }
+        for sensitive in [InputTarget(id: 10, secure: true), InputTarget(id: 10, labels: ["Card number"]),
+                          InputTarget(id: 10, labels: ["CVV"])] {
+            target = sensitive
+            try await driver.perform(click, on: screen)
+            target = InputTarget()
+            driver.cancel()
+            try await blocked(text, "last detected")
+            target = InputTarget(id: 10)
+            try await blocked(text, "last detected")
+            target = InputTarget(id: 11, labels: ["Search"])
+            try await driver.perform(text, on: screen)
+            check(hid.events.last?.type == .keyUp, "fresh focus clears previous sensitive field")
+        }
+        driver.inputTarget = { _, _, _ in InputTarget(secure: true) }
+        let secureUnknown = try await blocked(text, "secure")
+        check(secureUnknown.recoveryOptions.isEmpty, "a secure report survives missing identity")
+
+        driver.inputTarget = { _, _, _ in target }
+        target = InputTarget(id: 5, labels: ["Pay"])
+        let once = try await blocked(click, "payment")
+        driver.cancel()
+        check(!once.attemptRecovery(optionIndex: 0) && once.attemptRecovery(optionIndex: 1),
+              "explicit approval arms one action")
+        try await driver.perform(click, on: screen)
+        check(!once.attemptRecovery(optionIndex: 1) && hid.events.last?.type == .leftMouseUp,
+              "approval executes on unchanged target and cannot be armed twice")
+        let again = try await blocked(click, "payment")
+        check(again.attemptRecovery(optionIndex: 1), "arm approval for identity test")
+        target = InputTarget(id: 6, labels: ["Pay"])
+        try await blocked(click, "target changed")
+        let changed = try await blocked(click, "payment")
+        check(changed.attemptRecovery(optionIndex: 1), "arm approval for changed label test")
+        target.labels = ["Search"]
+        try await blocked(click, "target changed")
+        target = InputTarget(id: 7, secure: true)
+        let permit = try await blocked(text, "secure")
+        check(permit.attemptRecovery(optionIndex: 1), "allow one secure field action")
+        try await driver.perform(text, on: screen)
+        let retry = try await blocked(text, "secure")
+        check(retry.attemptRecovery(optionIndex: 1), "arm a retry that will be cancelled")
+        let cancelled = Task { @MainActor in try await driver.perform(text, on: screen) }
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            check(false, "cancelled retry dispatched")
+        } catch is CancellationError {
+            check(driver.approvedInput == nil, "a cancelled retry consumes its permission")
+        }
+        try await blocked(text, "secure")
+        let beforePartial = hid.events.count
+        driver.inputTarget = { _, _, _ in InputTarget(id: 9, secure: hid.events.count > beforePartial) }
+        do {
+            try await driver.perform(.type(text: String(repeating: "a", count: 21), submit: true), on: screen)
+            check(false, "secure focus change ignored")
+        } catch let stop as InputHandoff {
+            check(stop.recoveryOptions.isEmpty && hid.events.count == beforePartial + 2,
+                  "secure second chunk stops before input and never offers to replay a partial action")
+        }
+
+        // Time the added review only, with fake AX metadata and no waits or OS input.
+        let field = InputTarget(id: 1, labels: ["Search"])
+        driver.inputTarget = { _, _, _ in field }
+        for action in [click, VisionAction.type(text: "Order 4111111111111112", submit: false)] {
+            var samples: [Double] = []
+            for _ in 0..<1000 {
+                let start = ContinuousClock.now
+                let review = InputReview(action, nil)
+                if action == click {
+                    try review.check(driver, pid: 1, point: .zero, preview: true)
+                    try review.check(driver, pid: 1, point: .zero)
+                } else {
+                    try review.check(driver, pid: 1, point: nil, key: 0)
+                }
+                samples.append((ContinuousClock.now - start) / .microseconds(1))
+            }
+            samples.sort()
+            print(String(format: "Input review, %@ (fake AX, n=1000): p50 %.2f µs, p95 %.2f µs",
+                         action.historyLabel, samples[499], samples[949]))
+        }
+    }
+
+    private static func privacyBenchmark() throws {
+        let browser = ScreenWindow(pid: 9, bundleID: "com.apple.Safari", bounds: secret.bounds, title: "Bank")
+        let fake = protection(source([browser] + Array(repeating: editor, count: 99)))
+        let image = whiteImage(1920, 1080)
+        var samples: [Double] = []
+        for _ in 0..<60 {
+            let start = ContinuousClock.now
+            let regions = try fake.masks(fake.snapshot())
+            let result = try fake.masked(image, regions: regions)
+            withExtendedLifetime(result) { samples.append((ContinuousClock.now - start) / .milliseconds(1)) }
+        }
+        samples.sort()
+        print(String(format: "Privacy, 100 fake windows, 1920×1080, n=60: p50 %.3f ms, p95 %.3f ms",
+                     samples[29], samples[56]))
+        check(samples[29] < 5, "median privacy overhead below 5 ms")
+    }
+
     private static func frames() {
         func frame(_ time: Double, _ value: UInt8 = 0, cell: Int = 0) -> StreamFrame {
             var signature = [UInt8](repeating: 0, count: 576)
@@ -662,7 +1072,7 @@ enum ScreenDriverTests {
                                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
             return StreamFrame(image: context.makeImage()!, time: time, signature: signature)
         }
-        let cache = FrameCache()
+        let cache = try! FrameCache(privacy: protection(offline))
         check(cache.newest == nil && !cache.failed, "empty cache")
         cache.store(frame(2))
         cache.store(frame(1))
@@ -796,7 +1206,7 @@ enum ScreenDriverTests {
         // Driver: a click in a browser probes its load state (no stream: the browser's word or the clock).
         func clicked(_ browser: ((Double) -> PageState?)?) async -> (Double, SettleNote?) {
             var clock = 0.0
-            let driver = MacScreenDriver(inputIdle: { true }, dispatch: { _, _ in })
+            let driver = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { _, _ in })
             driver.streaming = false
             driver.preflightAccessibility = { true }
             driver.now = { clock }
@@ -827,13 +1237,25 @@ enum ScreenDriverTests {
             check(false, "cancelled settle wait returned")
         } catch { check(error is CancellationError, "cancellation stops the settle wait") }
 
+        // The wait keeps the caller's actor: every closure runs on the main thread, never on the global pool.
+        var offMain = 0, calls = 0
+        func onMain() {
+            calls += 1
+            if pthread_main_np() == 0 { offMain += 1 }
+        }
+        var isolated = SettleDetector(actionTime: 10, maximum: 0.3)
+        var waitClock = 10.0
+        _ = try? await isolated.wait(newest: { onMain(); return old }, now: { onMain(); return waitClock },
+                                     page: { onMain(); return nil }, sleep: { onMain(); waitClock += 0.05 })
+        check(calls > 6 && offMain == 0, "settle wait closures run on the main actor (\(offMain) of \(calls) off it)")
+
         // Driver without a stream: model waits keep their length on the injected clock; invalid replies cost 0.2 s.
         let screen = VisionObservation(imageJPEG: Data(), thumbnailJPEG: Data(), screenWidth: 100,
                                        screenHeight: 100, displayOriginX: 0, displayOriginY: 0,
                                        activeApp: "", windowTitle: "")
         for (seconds, expected) in [(0.2, 0.2), (1.0, 1.0), (0.0, 0.2), (9.0, 9.0), (90.0, 60.0)] {
             var clock = 0.0
-            let driver = MacScreenDriver(inputIdle: { true }, dispatch: { _, _ in })
+            let driver = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { _, _ in })
             driver.streaming = false
             driver.now = { clock }
             driver.sleepUntil = { _ in clock += 0.025 }
@@ -842,7 +1264,7 @@ enum ScreenDriverTests {
                 check(abs(clock - expected) < 0.03, "wait \(seconds) s without a stream lasts \(expected) s (\(clock))")
             } catch { check(false, "wait failed: \(error)") }
         }
-        let stopping = MacScreenDriver(inputIdle: { true }, dispatch: { _, _ in })
+        let stopping = MacScreenDriver(privacy: offline, inputIdle: { true }, dispatch: { _, _ in })
         stopping.sleepUntil = { [weak stopping] _ in stopping?.cancel() }
         do {
             try await stopping.perform(.wait(seconds: 3), on: screen)
@@ -890,11 +1312,18 @@ enum ScreenDriverTests {
         await clicks()
         await drags()
         await richInput()
+        do {
+            try privacyPolicy()
+            try privacyImages()
+            try await privacyInput()
+            try await sensitiveInput()
+            try privacyBenchmark()
+        } catch { check(false, "privacy checks threw: \(error)") }
         frames()
         await settleWaits()
         await fallback()
         await cancellation()
-        print("ScreenDriver offline checks (coordinates, wheel, JPEG, idle input, keys, Unicode, typing, idle guard, apps, permissions, clicks, drags, frame cache, settle, settle waits, fallback, cancellation)")
+        print("ScreenDriver offline checks (coordinates, wheel, JPEG, idle input, keys, Unicode, typing, idle guard, apps, permissions, clicks, drags, privacy, frame cache, settle, settle waits, fallback, cancellation)")
         print("\(passed) passed, \(failed) failed, 0 skipped, 0 filtered")
         if failed > 0 { exit(1) }
     }

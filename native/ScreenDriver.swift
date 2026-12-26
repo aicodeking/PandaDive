@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ApplicationServices
 import CoreGraphics
 import CoreMedia
@@ -15,12 +16,17 @@ enum ScreenGuard {
         return CGPoint(x: originX + nx * Double(width), y: originY + ny * Double(height))
     }
 
-    static func encodeJPEG(_ image: CGImage, maxWidth: Int, maxHeight: Int, quality: CGFloat) -> Data? {
-        guard maxWidth > 0, maxHeight > 0, (0...1).contains(quality) else { return nil }
+    static func jpegSize(_ image: CGImage, maxWidth: Int = 1280, maxHeight: Int = 960) -> (Int, Int) {
         let scale = min(1, CGFloat(maxWidth) / CGFloat(image.width),
                         CGFloat(maxHeight) / CGFloat(image.height))
         let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
         let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
+        return (width, height)
+    }
+
+    static func encodeJPEG(_ image: CGImage, maxWidth: Int, maxHeight: Int, quality: CGFloat) -> Data? {
+        guard maxWidth > 0, maxHeight > 0, (0...1).contains(quality) else { return nil }
+        let (width, height) = jpegSize(image, maxWidth: maxWidth, maxHeight: maxHeight)
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
@@ -200,6 +206,21 @@ final class FrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     private let lock = NSLock()
     private var frame: StreamFrame?
     private var stopped = false
+    private var handler: LiveFrameTap.Handler?
+    private var lastForward = -Double.infinity // sample queue only
+
+    private let privacy: ScreenFramePrivacy
+    private var previousMasks: [CGRect] // sample queue only
+    private var transitions: [(until: Double, regions: [CGRect])] = []
+
+    init(privacy: ScreenFramePrivacy) throws {
+        self.privacy = privacy
+        previousMasks = privacy.masks(try privacy.snapshot())
+    }
+
+    func setHandler(_ handler: LiveFrameTap.Handler?) {
+        lock.withLock { self.handler = handler }
+    }
 
     var newest: StreamFrame? { lock.withLock { frame } }
     var failed: Bool { lock.withLock { stopped } }
@@ -225,12 +246,40 @@ final class FrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
               let pixels = buffer.imageBuffer else { return }
         var image: CGImage?
         VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
-        guard let image, let signature = ScreenGuard.signature(image) else { return }
+        guard let image else { return }
         // Presentation times use the host clock. Fall back to arrival time if one ever looks implausible.
         let arrived = CMClockGetTime(CMClockGetHostTimeClock()).seconds
         let shown = buffer.presentationTimeStamp.seconds
-        store(StreamFrame(image: image, time: (arrived - 1...arrived).contains(shown) ? shown : arrived,
-                          signature: signature))
+        accept(image, time: (arrived - 1...arrived).contains(shown) ? shown : arrived, arrived: arrived)
+    }
+
+    func accept(_ raw: CGImage, time: Double, arrived: Double) {
+        guard !failed else { return }
+        let image: CGImage
+        do {
+            let current = privacy.masks(try privacy.snapshot())
+            // Several frames predating a move/close can still be queued. Keep the
+            // transition mask until the presentation clock passes that snapshot.
+            transitions.removeAll { time > $0.until }
+            if current != previousMasks {
+                let span = ScreenFramePrivacy.transition(from: previousMasks, to: current)
+                transitions.append((arrived, span))
+                previousMasks = current
+            }
+            image = try privacy.masked(raw, regions: transitions.isEmpty ? current : transitions.flatMap(\.regions))
+        } catch {
+            // A missed snapshot breaks continuity. Drop the cache and force a fresh target.
+            lock.withLock { stopped = true; frame = nil; handler = nil }
+            return
+        }
+        guard let signature = ScreenGuard.signature(image) else { return }
+        store(StreamFrame(image: image, time: time, signature: signature))
+        guard arrived - lastForward >= 1.0 / 6, let forward = lock.withLock({ handler }) else { return }
+        lastForward = arrived
+        if let jpeg = ScreenGuard.encodeJPEG(image, maxWidth: 1280, maxHeight: 960, quality: MacScreenDriver.jpegQuality) {
+            let (width, height) = ScreenGuard.jpegSize(image)
+            forward(jpeg, width, height)
+        }
     }
 }
 
@@ -317,8 +366,9 @@ struct SettleDetector {
 
     /// Polls until settled. Returns true when it settled, false at `maximum` (no frame, no change, still
     /// changing or still loading); `outcome` says how. `sleep` must check cancellation.
-    mutating func wait(newest: () -> StreamFrame?, now: () -> Double, page: () -> PageState? = { nil },
-                       sleep: () async throws -> Void) async throws -> Bool {
+    /// Runs on the caller's actor, so closures over main-actor state stay on the main actor.
+    mutating func wait(isolation: isolated (any Actor)? = #isolation, newest: () -> StreamFrame?, now: () -> Double,
+                       page: () -> PageState? = { nil }, sleep: () async throws -> Void) async throws -> Bool {
         while true {
             if let outcome = check(newest(), now: now(), page: page()) { return outcome != .timeout }
             try await sleep()
@@ -353,7 +403,13 @@ final class CaptureTarget {
     let bounds: CGRect
     let ownWindows: Set<CGWindowID>? // nil when the filter excludes this whole app
 
-    init(filter: SCContentFilter, displayID: CGDirectDisplayID, bounds: CGRect, ownWindows: Set<CGWindowID>?) {
+    let privacy: ScreenFramePrivacy
+    let included: Set<pid_t>?
+
+    init(filter: SCContentFilter, displayID: CGDirectDisplayID, bounds: CGRect, ownWindows: Set<CGWindowID>?,
+         privacy: ScreenFramePrivacy, included: Set<pid_t>?) {
+        self.privacy = privacy
+        self.included = included
         self.filter = filter
         self.displayID = displayID
         self.bounds = bounds
@@ -365,11 +421,12 @@ private final class LiveStream {
     static let maxEdge = 1920.0
 
     let target: CaptureTarget
-    let cache = FrameCache()
+    let cache: FrameCache
     private let stream: SCStream
 
     init(_ target: CaptureTarget) throws {
         self.target = target
+        cache = try FrameCache(privacy: target.privacy)
         let config = SCStreamConfiguration()
         let scale = min(1, Self.maxEdge / max(target.bounds.width, target.bounds.height))
         config.width = Int(target.bounds.width * scale)
@@ -432,13 +489,13 @@ enum MacPermissions {
         return app.processIdentifier
     }
 
-    private static func read(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-        guard AXUIElementSetMessagingTimeout(element, 0.1) == .success else { return nil }
+    static func read(_ element: AXUIElement, _ key: String, timeout: Float = 0.1) -> CFTypeRef? {
+        guard timeout > 0, AXUIElementSetMessagingTimeout(element, timeout) == .success else { return nil }
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
     }
 
-    private static func element(_ value: CFTypeRef?) -> AXUIElement? {
+    static func element(_ value: CFTypeRef?) -> AXUIElement? {
         guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
     }
@@ -467,6 +524,74 @@ enum MacPermissions {
     }
 }
 
+/// Identity and labels only. Never request a field value, selection or surrounding text.
+struct InputTarget: Equatable {
+    var id: AnyHashable?
+    var secure = false
+    var labels: [String] = []
+    var defaultButton: AnyHashable?
+
+    // One budget for the hit test and all attributes, including parent buttons and Return's default.
+    static let budget = 0.012
+
+    @MainActor static func inspect(pid: pid_t?, point: CGPoint?, pressingReturn: Bool) -> InputTarget {
+        var target = InputTarget(secure: point == nil && IsSecureEventInputEnabled())
+        guard let pid else { return target }
+        let app = AXUIElementCreateApplication(pid)
+        let end = ProcessInfo.processInfo.systemUptime + budget
+        func remaining() -> Float { Float(end - ProcessInfo.processInfo.systemUptime) }
+        func child(_ node: AXUIElement, _ key: String) -> AXUIElement? {
+            BrowserPage.element(BrowserPage.read(node, key, timeout: remaining()))
+        }
+        var node: AXUIElement?
+        if let point {
+            let timeout = remaining()
+            guard timeout > 0, AXUIElementSetMessagingTimeout(app, timeout) == .success,
+                  AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &node) == .success
+            else { return target }
+        } else {
+            node = child(app, kAXFocusedUIElementAttribute)
+        }
+        // A browser may return the text or icon inside a button. Walk only a short parent chain.
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent", kAXParentAttribute,
+                    kAXTitleUIElementAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                    kAXPlaceholderValueAttribute, "AXLabel"]
+        func inspectNode(_ element: AXUIElement) -> (String?, AXUIElement?) {
+            var raw: CFArray?
+            let timeout = remaining()
+            guard timeout > 0, AXUIElementSetMessagingTimeout(element, timeout) == .success,
+                  AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw) == .success,
+                  let values = raw as? [AnyObject], values.count == keys.count else { return (nil, nil) }
+            let role = values[0] as? String
+            if role == kAXSecureTextFieldSubrole || values[1] as? String == kAXSecureTextFieldSubrole ||
+                values[2] as? Bool == true { target.secure = true }
+            target.labels += values.dropFirst(5).compactMap { $0 as? String }
+            if let label = BrowserPage.element(values[4]),
+               let title = BrowserPage.read(label, kAXTitleAttribute, timeout: remaining()) as? String {
+                target.labels.append(title)
+            }
+            return (role, BrowserPage.element(values[3]))
+        }
+        if let node {
+            target.id = node
+            var current = node
+            for _ in 0..<3 {
+                let (role, parent) = inspectNode(current)
+                guard point != nil, let parent, let role,
+                      ["AXStaticText", "AXImage", "AXGroup"].contains(role) else { break }
+                current = parent
+                target.id = current
+            }
+        }
+        if pressingReturn, let window = child(app, kAXFocusedWindowAttribute),
+           let button = child(window, kAXDefaultButtonAttribute) {
+            target.defaultButton = button
+            _ = inspectNode(button)
+        }
+        return target
+    }
+}
+
 @MainActor final class MacScreenDriver: ScreenDriver, SettleReporting {
     var onClick: (CGPoint) -> Void = { _ in }
     private let inputIdle: () -> Bool
@@ -474,8 +599,13 @@ enum MacPermissions {
     // A private-state source keeps our synthetic modifiers out of the state the idle guard reads.
     let source = CGEventSource(stateID: .privateState)
 
-    convenience init() {
-        self.init(inputIdle: {
+    let privacy: ScreenPrivacySource
+    var isLocal = false {
+        didSet { if isLocal != oldValue { cancel() } }
+    }
+
+    convenience init(local: Bool = false) {
+        self.init(privacy: ScreenPrivacySource(), inputIdle: {
             ScreenGuard.inputIdle(flags: CGEventSource.flagsState(.hidSystemState),
                                   pressedMouseButtons: NSEvent.pressedMouseButtons)
         }, dispatch: { event, release in
@@ -483,14 +613,24 @@ enum MacPermissions {
             event.post(tap: .cghidEventTap)
             release?.post(tap: .cghidEventTap)
         })
+        isLocal = local
         pageProbe = BrowserPage.probe
+        inputTarget = InputTarget.inspect
     }
 
-    init(inputIdle: @escaping () -> Bool, dispatch: @escaping (CGEvent, CGEvent?) -> Void) {
+    init(privacy: ScreenPrivacySource, inputIdle: @escaping () -> Bool,
+         dispatch: @escaping (CGEvent, CGEvent?) -> Void) {
+        self.privacy = privacy
         self.inputIdle = inputIdle
         self.dispatch = dispatch
         fallback.onFailure = { [weak self] in self?.live = nil }
     }
+
+    // Injected drivers never consult the live Accessibility tree.
+    var inputTarget: (pid_t?, CGPoint?, Bool) -> InputTarget = { _, _, _ in InputTarget() }
+    var approvedInput: InputReview.Approval?
+    // Retain only an identity, never a field value. A pause drops approvals but needn't move focus.
+    var sensitiveFocus: (pid: pid_t?, id: AnyHashable?)?
 
     private var promptedScreen = false
     private var promptedAccessibility = false
@@ -509,7 +649,16 @@ enum MacPermissions {
     var now: () -> Double = { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
     /// Off: every capture is a one-shot screenshot after a fixed settle (the pre-stream behavior).
     var streaming = true
-    private var live: LiveStream?
+    private var live: LiveStream? {
+        didSet {
+            oldValue?.cache.setHandler(nil)
+            live?.cache.setHandler(onLiveFrame)
+        }
+    }
+    var onLiveFrame: LiveFrameTap.Handler? {
+        didSet { live?.cache.setHandler(onLiveFrame) }
+    }
+    private weak var attachedTap: LiveFrameTap?
     private let fallback = StreamFallback()
     private var lastActionTime = -Double.infinity
     /// A page-load probe for the frontmost browser, nil when it isn't one. Off unless set (tests stay offline).
@@ -529,6 +678,7 @@ enum MacPermissions {
 
     func cancel() {
         generation = UUID()
+        approvedInput = nil
         live = nil
     }
 
@@ -541,8 +691,10 @@ enum MacPermissions {
         let deadline = ContinuousClock.now + duration
         try check(token)
         while ContinuousClock.now < deadline {
-            try await sleepUntil(min(deadline, .now + .milliseconds(25)))
+            let slice = min(deadline, .now + .milliseconds(25))
+            try await sleepUntil(slice)
             try check(token)
+            if slice == deadline { return }
         }
     }
 
@@ -564,23 +716,45 @@ enum MacPermissions {
     }
 
     private func captureScreen(_ token: UUID) async throws -> VisionObservation {
+        if let tap = LiveFrameTap.current, attachedTap !== tap {
+            attachedTap = tap
+            onLiveFrame = tap.forward
+            tap.detach = { [weak self, weak tap] in
+                guard let self, attachedTap === tap else { return }
+                onLiveFrame = nil
+                attachedTap = nil
+            }
+        }
         let target = try await currentTarget(token)
-        let bounds = target.bounds
-        let image = streaming
-            ? try await fallback.image(stream: { try await streamFrame(target, token: token) },
-                                       oneShot: { try await screenshot(target, token: token) })
+        let (image, before) = streaming
+            ? try await fallback.image(stream: {
+                // The cache already covered all earlier masks.
+                (try await streamFrame(target, token: token), [CGRect]())
+            }, oneShot: { try await screenshot(target, token: token) })
             : try await screenshot(target, token: token)
         try check(token)
-        let app = NSWorkspace.shared.frontmostApplication
-        let title = app.flatMap { windowTitle(pid: $0.processIdentifier, bounds: bounds) } ?? ""
-        guard let jpeg = ScreenGuard.encodeJPEG(image, maxWidth: 1280, maxHeight: 960, quality: Self.jpegQuality),
-              let thumbnail = ScreenGuard.encodeJPEG(image, maxWidth: 384, maxHeight: 288, quality: 0.75)
-        else { throw VisionFailure.message("Couldn’t encode the screenshot.") }
+        let result = try observation(image, privacy: target.privacy, before: before)
         try check(token)
+        return result
+    }
+
+    // Recheck on delivery too: a settled/confirmation frame may have waited in the cache.
+    func observation(_ raw: CGImage, privacy: ScreenFramePrivacy, before: [CGRect] = []) throws -> VisionObservation {
+        let bounds = privacy.bounds
+        let app = privacy.source.frontmost()
+        let list = try privacy.snapshot()
+        let metadata = list.metadata(app, on: bounds)
+        let regions = ScreenFramePrivacy.transition(from: before, to: privacy.masks(list))
+        let image = try privacy.masked(raw, regions: regions)
+        guard let jpeg = ScreenGuard.encodeJPEG(image, maxWidth: 1280, maxHeight: 960, quality: Self.jpegQuality),
+              let thumbnail = onLiveFrame != nil ? Data() : ScreenGuard.encodeJPEG(image, maxWidth: 384, maxHeight: 288, quality: 0.75)
+        else { throw VisionFailure.message("Couldn’t encode the screenshot.") }
+        let (width, height) = ScreenGuard.jpegSize(image)
         return VisionObservation(imageJPEG: jpeg, thumbnailJPEG: thumbnail,
                                  screenWidth: Int(bounds.width), screenHeight: Int(bounds.height),
                                  displayOriginX: bounds.minX, displayOriginY: bounds.minY,
-                                 activeApp: app?.localizedName ?? "", windowTitle: title)
+                                 activeApp: metadata.app, windowTitle: metadata.title,
+                                 jpegWidth: width, jpegHeight: height)
     }
 
     // CGEvent and CGDisplayBounds use global, top-left coordinates in points,
@@ -604,7 +778,14 @@ enum MacPermissions {
     // Reuse the running stream's target while the display and own-window exclusions still hold.
     private func currentTarget(_ token: UUID) async throws -> CaptureTarget {
         let hovered = Self.cursorDisplay()
-        if let target = live?.target, target.displayID == (hovered ?? CGMainDisplayID()),
+        let policy = privacy.policy().effective(local: isLocal)
+        if let target = live?.target, target.privacy.policy == policy,
+           target.included.map({ ids in
+               !NSWorkspace.shared.runningApplications.contains {
+                   $0.processIdentifier != ProcessInfo.processInfo.processIdentifier &&
+                   !policy.blocks($0.bundleIdentifier) && !ids.contains($0.processIdentifier)
+               }
+           }) ?? true, target.displayID == (hovered ?? CGMainDisplayID()),
            CGDisplayBounds(target.displayID) == target.bounds,
            target.ownWindows == nil || target.ownWindows == Self.ownWindowIDs() {
             return target
@@ -618,17 +799,34 @@ enum MacPermissions {
         let bounds = CGDisplayBounds(display.displayID)
         guard !bounds.isEmpty else { throw VisionFailure.message("The selected screen is unavailable.") }
         let pid = ProcessInfo.processInfo.processIdentifier
-        let ownApps = content.applications.filter { $0.processID == pid }
-        // Exceptions to an excluded app would re-include its windows. Use explicit
-        // window exceptions only when the process isn't listed as an application.
-        let ownSCWindows = ownApps.isEmpty ? content.windows.filter { $0.owningApplication?.processID == pid } : []
-        let filter = SCContentFilter(display: display, excludingApplications: ownApps,
-                                     exceptingWindows: ownSCWindows)
+        let filter: SCContentFilter
+        var excluded = Set<pid_t>()
+        var included: Set<pid_t>?
+        var ownWindows: Set<CGWindowID>?
+        if policy.onlySelected {
+            let apps = content.applications.filter { $0.processID != pid && !policy.blocks($0.bundleIdentifier) }
+            let ids = Set(apps.map(\.processID))
+            included = ids
+            // These windows aren't in the composition. Masking their rectangles again
+            // would also hide allowed apps in front of them.
+            excluded = Set(content.applications.map(\.processID)).subtracting(ids)
+            filter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
+        } else {
+            let apps = content.applications.filter { $0.processID == pid || policy.blocks($0.bundleIdentifier) }
+            excluded = Set(apps.map(\.processID))
+            // Exceptions to an excluded app would re-include its windows.
+            let own = excluded.contains(pid) ? [] : content.windows.filter { $0.owningApplication?.processID == pid }
+            if !excluded.contains(pid) { ownWindows = Set(own.map(\.windowID)) }
+            filter = SCContentFilter(display: display, excludingApplications: apps, exceptingWindows: own)
+        }
+        let protection = ScreenFramePrivacy(source: privacy, local: isLocal, bounds: bounds,
+                                            policy: policy, excluded: excluded)
         return CaptureTarget(filter: filter, displayID: display.displayID, bounds: bounds,
-                             ownWindows: ownApps.isEmpty ? Set(ownSCWindows.map(\.windowID)) : nil)
+                             ownWindows: ownWindows, privacy: protection, included: included)
     }
 
-    private func screenshot(_ target: CaptureTarget, token: UUID) async throws -> CGImage {
+    // Keep the pre-capture mask until observation() takes the post-capture snapshot.
+    private func screenshot(_ target: CaptureTarget, token: UUID) async throws -> (CGImage, [CGRect]) {
         // Without frames to compare, keep the fixed settle delay after an action.
         let remaining = lastActionTime + SettleDetector.maximum - now()
         if remaining > 0 { try await pause(.seconds(remaining), token: token) }
@@ -636,9 +834,10 @@ enum MacPermissions {
         config.width = Int(target.bounds.width)
         config.height = Int(target.bounds.height)
         config.showsCursor = false
+        let before = target.privacy.masks(try target.privacy.snapshot())
         let image = try await SCScreenshotManager.captureImage(contentFilter: target.filter, configuration: config)
         try check(token)
-        return image
+        return (image, before)
     }
 
     // The newest complete frame once the screen settles after the last action.
@@ -659,6 +858,8 @@ enum MacPermissions {
             guard !stream.cache.failed else { throw VisionFailure.message("The screen stream stopped.") }
             let time = now()
             if let frame = stream.cache.newest {
+                // Keep the fresh-frame barrier, skip the quiet period for live inference.
+                if onLiveFrame != nil, frame.time > lastActionTime { return frame.image }
                 if let outcome = settle.check(frame, now: time, page: nil) {
                     note(outcome, since: started)
                     return frame.image
@@ -693,20 +894,6 @@ enum MacPermissions {
         return settle.outcome ?? .timeout
     }
 
-    private func windowTitle(pid: pid_t, bounds: CGRect) -> String? {
-        guard let windows = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        else { return nil }
-        for window in windows {
-            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
-                  window[kCGWindowLayer as String] as? Int == 0,
-                  let rect = window[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation: rect), frame.intersects(bounds) else { continue }
-            return window[kCGWindowName as String] as? String
-        }
-        return nil
-    }
-
     private func application(named name: String) throws -> URL {
         let fm = FileManager.default
         var dirs = fm.urls(for: .applicationDirectory, in: [.userDomainMask, .localDomainMask, .systemDomainMask])
@@ -727,21 +914,24 @@ enum MacPermissions {
     }
 
     func perform(_ action: VisionAction, on observation: VisionObservation) async throws {
+        // Even a retry cancelled before dispatch must consume its one-shot permission.
+        let approval = approvedInput
+        approvedInput = nil
         let token = generation
         try check(token)
         // Waits and replies change nothing on screen, so they don't restart the settle clock.
         let changesScreen = switch action {
-        case .answer, .done, .wait, .tool: false
+        case .answer, .done, .wait, .tool, .appTool: false
         default: true
         }
         // Batched actions follow each other without a capture: let the previous one settle first.
         // After a capture this returns at once, since the model call outlasts the settle maximum.
-        if changesScreen { _ = try await settleWait(SettleDetector(actionTime: lastActionTime), token: token) }
+        if changesScreen && onLiveFrame == nil { _ = try await settleWait(SettleDetector(actionTime: lastActionTime), token: token) }
         switch action {
         case .leftClick, .doubleClick, .rightClick, .tripleClick, .middleClick, .move, .drag, .scroll, .key, .type:
             try requireAccessibility()
             try await awaitIdle(token)
-        case .answer, .done, .wait, .openURL, .openApp, .tool: break
+        case .answer, .done, .wait, .openURL, .openApp, .tool, .appTool: break
         }
         // An open whose load already settled counts from when it opened, so the next capture needn't wait again.
         var settledFrom: Double?
@@ -755,7 +945,7 @@ enum MacPermissions {
         // A click or key in a browser may start a navigation: probe its load state while settling.
         let browser = Self.mayNavigate(action) ? pageProbe() : nil
         switch action {
-        case .answer, .done, .tool: return // tools run through SystemTools in VisionLoop
+        case .answer, .done, .tool, .appTool: return // tools run in VisionLoop
         case .wait(let seconds):
             _ = try await load(SettleDetector(actionTime: now(), minimum: SettleDetector.loadMinimum,
                                               maximum: VisionAction.clampWait(seconds), window: SettleDetector.loadWindow,
@@ -783,7 +973,7 @@ enum MacPermissions {
                                         maximum: Self.openAppMaximum, window: SettleDetector.loadWindow)
             if try await load(launch, page: nil) != .timeout { settledFrom = opened }
         case .leftClick, .doubleClick, .rightClick, .tripleClick, .middleClick, .move, .drag, .scroll, .key, .type:
-            try await input(action, on: observation, token: token)
+            try await input(action, on: observation, token: token, review: InputReview(action, approval))
         }
         // Fast settle unless the browser reports a load starting; then up to 5 s for the page.
         if let browser {
@@ -803,7 +993,7 @@ enum MacPermissions {
     }
 
     /// About half the bytes of 0.85 at the same 1280×960 size; small text stays readable.
-    static let jpegQuality: CGFloat = 0.65
+    nonisolated static let jpegQuality: CGFloat = 0.65
     static let openAppMaximum = 0.7, pageProbeInterval = 0.1
     static let idleGrace = 1.5
     static let idlePoll: Duration = .milliseconds(50)
