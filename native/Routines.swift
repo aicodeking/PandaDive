@@ -60,6 +60,22 @@ struct Routine: Identifiable, Codable, Equatable, Sendable {
     fileprivate var enabledAt: Date?
     fileprivate var claimed: [String: Date] = [:]
 
+    // Explicit because before Swift 6.4 the fileprivate fields make the memberwise init fileprivate.
+    init(id: UUID = UUID(), name: String, prompt: String, mode: VisionProviderMode,
+         inputs: [String: String] = [:], schedule: RoutineSchedule = RoutineSchedule(), enabled: Bool = true,
+         allowedTools: Set<String> = [], lastRun: Date? = nil, lastResult: RoutineResult? = nil) {
+        self.id = id
+        self.name = name
+        self.prompt = prompt
+        self.mode = mode
+        self.inputs = inputs
+        self.schedule = schedule
+        self.enabled = enabled
+        self.allowedTools = allowedTools
+        self.lastRun = lastRun
+        self.lastResult = lastResult
+    }
+
     static let meetingPrep = Routine(
         id: UUID(uuidString: "73793A41-F10A-40AA-BB72-5205C069913A")!,
         name: "Meeting prep",
