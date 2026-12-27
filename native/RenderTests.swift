@@ -168,9 +168,19 @@ struct RenderTests {
         }
         await Task.yield()
         host.layoutSubtreeIfNeeded()
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+        // Always 2x: a caching bitmap follows the display, and a 1x runner would halve every size below.
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int((host.bounds.width * 2).rounded(.up)),
+            pixelsHigh: Int((host.bounds.height * 2).rounded(.up)), bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
             check(false, filename)
             return
+        }
+        bitmap.size = host.bounds.size
+        if let native = host.bitmapImageRepForCachingDisplay(in: host.bounds),
+           min(native.pixelsWide, native.pixelsHigh) <= 64 {
+            print("SCALE \(filename) display \(window.backingScaleFactor)x, \(host.bounds.size) pt: "
+                + "\(native.pixelsWide)x\(native.pixelsHigh) px, now \(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px")
         }
         host.cacheDisplay(in: host.bounds, to: bitmap)
         guard let image = bitmap.cgImage, image.width > 64, image.height > 64,
