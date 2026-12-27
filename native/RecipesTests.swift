@@ -348,6 +348,11 @@ private func error<T>(_ body: () throws -> T) -> RecipeError? {
         try ranked.failed("flaky", step: 0, now: start + 7)
         check(ranked.offers(app: "chrome", page: "a.com/x").map(\.id) == ["page", "host"])
         check(ranked.offers(app: "notes", page: nil).map(\.id).prefix(3) == ["new", "old", "flaky"])
+        // Saved without a site: only where there is no site now either.
+        check(ranked.offers(app: "notes", page: "a.com/x").isEmpty, "a recipe without a site is not offered on one")
+        let siteless = RecipeContext(app: "chrome", page: nil)
+        check(!siteless.matches(app: "chrome", page: "a.com/x") && siteless.matches(app: "chrome", page: nil)
+              && !siteless.matches(app: "notes", page: nil))
         try learn("long", app: "notes", page: nil, at: 8, goal: String(repeating: "g", count: 301))
         check(!ranked.offers(app: "notes", page: nil).contains { $0.id == "long" }, "over the wire limit")
         check(ranked.exact(goal: String(repeating: "g", count: 301))?.id == "long")

@@ -931,6 +931,12 @@ struct InputTarget: Equatable {
         case .leftClick, .doubleClick, .rightClick, .tripleClick, .middleClick, .move, .drag, .scroll, .key, .type:
             try requireAccessibility()
             try await awaitIdle(token)
+            if let replay = ReplayGuard.current {
+                try await replay.arm(self)
+                try check(token)
+                // Input that started during that read may be about to change the app or the focus.
+                guard inputIdle() else { throw ReplayGuard.Changed() }
+            }
         case .answer, .done, .wait, .openURL, .openApp, .tool, .appTool: break
         }
         // An open whose load already settled counts from when it opened, so the next capture needn't wait again.

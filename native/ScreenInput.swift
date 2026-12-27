@@ -160,6 +160,43 @@ struct InputHandoff: LocalizedError, RecoverableError {
     }
 }
 
+/// What one replayed action still needs once the driver has finished waiting. Task-local, so it reaches the driver
+/// through decorators and ends with its action, even one that is cancelled or fails. Ordinary actions have none.
+@MainActor final class ReplayGuard {
+    /// The app, site or focus is no longer what the saved task needs. Nothing more was sent.
+    struct Changed: Error {}
+    @TaskLocal static var current: ReplayGuard?
+
+    private var needsFocus: Bool
+    private let holds: () async -> Bool
+    private var pid: pid_t?
+    private var focus: AnyHashable?
+
+    /// `holds` reads the screen again. `needsFocus`: the action goes to the focused control.
+    init(needsFocus: Bool, holds: @escaping () async -> Bool) {
+        self.needsFocus = needsFocus
+        self.holds = holds
+    }
+
+    /// After the driver's waits. Notes the app and focused control first, so a change during the read shows up in `check`.
+    func arm(_ driver: MacScreenDriver) async throws {
+        pid = driver.privacy.frontmost()?.pid
+        focus = needsFocus ? driver.inputTarget(pid, nil, false).id : nil
+        guard await holds() else { throw Changed() }
+        try check(driver)
+    }
+
+    /// Right before every event.
+    func check(_ driver: MacScreenDriver) throws {
+        guard let pid, driver.privacy.frontmost()?.pid == pid else { throw Changed() }
+        guard needsFocus else { return }
+        guard let focus, driver.inputTarget(pid, nil, false).id == focus else { throw Changed() }
+    }
+
+    /// A typed Tab moves the focus on purpose. Only the app is compared from there on.
+    func movedFocus() { needsFocus = false }
+}
+
 /// Synthetic mouse and keyboard input for MacScreenDriver. `perform` has already settled the screen,
 /// checked Accessibility and waited for the user's hands to be idle.
 extension MacScreenDriver {
@@ -306,6 +343,7 @@ extension MacScreenDriver {
                 try await pause(.milliseconds(25), token: token)
             case .tab:
                 try press(48, token: token, review: review)
+                ReplayGuard.current?.movedFocus()
                 try await pause(.milliseconds(25), token: token)
             }
         }
@@ -386,6 +424,7 @@ extension MacScreenDriver {
             }
         }
         try check(token)
+        try ReplayGuard.current?.check(self)
         dispatch(event, release)
     }
 }

@@ -278,7 +278,8 @@ struct RecipeContext: Equatable, Sendable {
 
     func matches(app current: String?, page address: String?) -> Bool {
         guard !app.isEmpty, current == app else { return false }
-        guard let page else { return true }
+        // Saved without a site (a native app, or a page that couldn't be read): never run it on one.
+        guard let page else { return address == nil }
         let host = page.prefix { $0 != "/" }
         return !host.isEmpty && address?.prefix { $0 != "/" } == host
     }

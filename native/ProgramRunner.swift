@@ -390,7 +390,7 @@ struct ProgramTrace: Equatable, Sendable {
         hooks.trace(trace)
         let replay = program != nil
         if replay, approve, !approved {
-            let what = ReflexRules.describe(step.action, target: step.target)
+            let what = ReflexRules.describe(step.action, target: step.target ?? program?.focus[index])
             guard try await hooks.ask("Allow PandaDive to \(what)? It may not be undoable.", [Self.refuse, Self.allow])
                     == Self.allow else { return .refused(what) }
             return try await run(step, index: index, sent: sent, notes: notes, program: program, approved: true, hooks)
@@ -403,6 +403,25 @@ struct ProgramTrace: Equatable, Sendable {
             guard let wanted = program.focus[index] else { return true }
             guard let found = map.find(wanted).usable, found.focused, !found.secure else { return false }
             return map.controls.filter(\.focused) == [found]
+        }
+
+        /// Runs one action. A replayed one is checked again by the driver, after its own waits and before every event.
+        /// Nil: the app, site or `field`'s focus changed, and nothing more was sent.
+        func act(_ action: VisionAction, typingIn field: ControlTarget? = nil) async throws -> VisionActFlow? {
+            guard replay else { return try await hooks.act(action, "") }
+            let guarded = ReplayGuard(needsFocus: (field ?? program?.focus[index]) != nil) { [reader] in
+                let map = await reader.controls()
+                guard matches(map) else { return false }
+                guard let field else { return true }
+                guard let found = map?.find(field).usable else { return false }
+                return found.focused && !found.secure
+            }
+            do {
+                return try await ReplayGuard.$current.withValue(guarded) { try await hooks.act(action, "") }
+            } catch is ReplayGuard.Changed {
+                try hooks.check()
+                return nil
+            }
         }
 
         // Find the control again on the current screen.
@@ -495,7 +514,8 @@ struct ProgramTrace: Equatable, Sendable {
         // A click into the field that already has the focus would only drop its selection.
         if case .type = action, let control, let before, !control.focused {
             let wanted = target ?? ReflexRules.target(for: control, in: before)
-            switch try await hooks.act(.leftClick(x: Double(control.center.x), y: Double(control.center.y)), "") {
+            switch try await act(.leftClick(x: Double(control.center.x), y: Double(control.center.y))) {
+            case nil: return .stopped(Self.contextStop)
             case .ran: break
             case .handedOff: return .handedOff
             case .ended, .finished: return .stopped(Stop(reason: "paused", line: nil, failure: false))
@@ -529,6 +549,8 @@ struct ProgramTrace: Equatable, Sendable {
             seeking = true
         } else { seeking = false }
         let allowLoose = !replay && !irreversible && (seeking || field.map(IrreversibleControl.saves) != true)
+        var typingIn: ControlTarget?
+        if case .type = action, let control, let before { typingIn = target ?? ReflexRules.target(for: control, in: before) }
         var origin = before
         var deadline: Double?
         var attempts = 0
@@ -538,7 +560,8 @@ struct ProgramTrace: Equatable, Sendable {
             try hooks.check()
             if let stop = interruption(notes, hooks) { return .stopped(stop) }
             if replay, attempts > 0, !matches(origin) { return .ran(Self.contextStop) }
-            switch try await hooks.act(action, "") {
+            switch try await act(action, typingIn: typingIn) {
+            case nil: return .ran(Self.contextStop)
             case .ran: break
             case .handedOff: return .handedOff
             case .ended, .finished: return .stopped(Stop(reason: "paused", line: nil, failure: false))
@@ -869,7 +892,7 @@ enum ReflexRules {
         case .doubleClick: "double-click" + on
         case .tripleClick: "triple-click" + on
         case .type(_, let submit): (submit ? "type and submit" : "type") + (on.isEmpty ? "" : " in" + on)
-        case .key(let keys): "press " + keys.joined(separator: "+")
+        case .key(let keys): "press " + keys.joined(separator: "+") + (on.isEmpty ? "" : " on" + on)
         default: StepTrace.label(action) + on
         }
     }

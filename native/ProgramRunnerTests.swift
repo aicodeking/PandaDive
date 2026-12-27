@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // Reflex in the run loop: fake client, driver, controls and clock. No sleeps, no screen, no network.
@@ -59,6 +60,8 @@ private final class Bodies: @unchecked Sendable {
     var map: () -> ControlMap? = { nil }
     var onPerform: (VisionAction) throws -> Void = { _ in }
     var onState: (VisionRunState) -> Void = { _ in }
+    /// The real driver behind this one, for tests of its own waits and events.
+    var base: MacScreenDriver?
     private var replyOpen = false
     private var gate: CheckedContinuation<Void, Never>?
 
@@ -123,9 +126,10 @@ private final class Bodies: @unchecked Sendable {
             gate.resume()
         }
         try onPerform(action)
+        try await base?.perform(action, on: observation)
     }
 
-    func cancel() {}
+    func cancel() { base?.cancel() }
 
     func controls() async -> ControlMap? {
         reads += 1
@@ -152,6 +156,7 @@ private final class Bodies: @unchecked Sendable {
     static func run(_ passed: (String) -> Void) async throws {
         try await typingTargets(passed)
         try await replayContext(passed)
+        try await replayTiming(passed)
         try await scrolling(passed)
         try await evidence(passed)
         try await programs(passed)
@@ -205,6 +210,173 @@ private final class Bodies: @unchecked Sendable {
         }
         precondition(failures.isEmpty, failures.joined(separator: "; "))
         passed("targeted typing rejects Send and Delete first, second and in replay")
+    }
+
+    /// What the user does while the real driver waits or types.
+    @MainActor private final class Desk {
+        var app = "browser", site = "a.test/edit", focus = "Name"
+        var readable = true, identified = true, held = false
+        var events: [CGEvent] = []
+        var sleeps = 0
+        var onSleep: () -> Void = {}
+        var onEvent: (CGEvent) -> Void = { _ in }
+
+        var map: ControlMap? {
+            guard readable else { return nil }
+            let fields = ["Name", "Other"].enumerated().map { index, label in
+                control(index + 1, "field", label, x: 0.1 + 0.3 * Double(index), y: 0.1, focused: focus == label)
+            }
+            return ControlMap(controls: fields, activeApp: app, bundleID: app, windowTitle: "", page: site)
+        }
+        var pid: pid_t { app == "browser" ? 900_001 : 900_002 }
+
+        /// The real driver with a fake clock, keyboard, front app and Accessibility tree.
+        func driver(_ rig: Rig) -> MacScreenDriver {
+            let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let windows = [ScreenWindow(pid: 900_001, bundleID: "browser", bounds: bounds, title: "A"),
+                           ScreenWindow(pid: 900_002, bundleID: "other", bounds: bounds, title: "B")]
+            let driver = MacScreenDriver(
+                privacy: ScreenPrivacySource(policy: { ScreenPrivacy() }, windows: { windows }, frontmost: { [unowned self] in
+                    ScreenFrontApp(pid: pid, bundleID: app, name: app)
+                }), inputIdle: { [unowned self] in !held }, dispatch: { [unowned self] event, release in
+                    events += [event] + (release.map { [$0] } ?? [])
+                    onEvent(event)
+                })
+            driver.preflightAccessibility = { true }
+            driver.now = { [unowned rig] in rig.clock }
+            driver.sleepUntil = { [unowned self, unowned rig] _ in
+                rig.clock += 0.05
+                sleeps += 1
+                onSleep()
+            }
+            driver.inputTarget = { [unowned self] _, point, _ in
+                InputTarget(id: identified ? AnyHashable(point == nil ? focus : "pointer") : nil, labels: [focus])
+            }
+            return driver
+        }
+    }
+
+    private static func replayTiming(_ passed: (String) -> Void) async throws {
+        let dir = try folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RecipeStore(directory: dir, checks: ProgramRunner.checks)
+        let paste = VisionAction.key(keys: ["cmd", "v"])
+        let words = String(repeating: "abcde", count: 10) // three key events of at most 20 characters
+        let write = VisionAction.type(text: words, submit: true), writeGoal = "Write " + words
+        let name = Desk().map!.controls[0]
+        func seed(_ goal: String, _ action: VisionAction, untargeted: Bool) throws {
+            let step = ExecutedStep(action: action, control: name, map: Desk().map!, expect: .appears(target(name)),
+                                    met: true, protected: false, untargeted: untargeted)
+            _ = try store.learn(RecipeRecorder(goal: goal, mode: .bambooed, checks: ProgramRunner.checks).recording(step)
+                .compile(ending: .done(success: true, text: ""), id: untargeted ? "paste" : "write", now: Date()).get())
+        }
+        try seed("Paste", paste, untargeted: true)
+        try seed(writeGoal, write, untargeted: false)
+
+        var errors: [String] = []
+        /// Replays with the real driver. `downs` are the key and button presses that may reach the Mac.
+        @discardableResult
+        func replay(_ what: String, _ goal: String, downs: Int, stops: Bool = true,
+                    _ setUp: (Desk, Rig) -> Void) async throws -> (Desk, Rig) {
+            let desk = Desk(), rig = Rig()
+            rig.map = { desk.map }
+            rig.base = desk.driver(rig)
+            setUp(desk, rig)
+            let loop = rig.makeLoop(learning: true, directory: dir)
+            rig.onState = { if case .asking = $0 { loop.resume(note: ProgramRunner.allow) } }
+            _ = try await loop.run(goal: goal, status: { _ in })
+            let sent = desk.events.filter { [.keyDown, .leftMouseDown].contains($0.type) }.count
+            if sent != downs || downs == 0 && !desk.events.isEmpty { errors.append("\(what): \(sent) presses, \(desk.events.count) events") }
+            let told = history(rig, 0, contains: "app, site or focus changed")
+            if told != stops || rig.requests.isEmpty == stops { errors.append("\(what): stop reported \(told)") }
+            return (desk, rig)
+        }
+        /// Keys are held as the driver starts, something changes, then they are released.
+        func held(_ change: @escaping (Desk) -> Void) -> (Desk, Rig) -> Void {
+            { desk, _ in
+                desk.held = true
+                desk.onSleep = { [unowned desk] in
+                    if desk.sleeps == 2 { change(desk) }
+                    if desk.sleeps == 4 { desk.held = false }
+                }
+            }
+        }
+
+        let (away, awayRig) = try await replay("app during wait", "Paste", downs: 0, held { $0.app = "other" })
+        try await replay("focus during wait", "Paste", downs: 0, held { $0.focus = "Other" })
+        try await replay("site during wait", "Paste", downs: 0, held { $0.site = "b.test/edit" })
+        try await replay("unreadable screen", "Paste", downs: 0, held { $0.readable = false })
+        try await replay("unknown focus", "Paste", downs: 0, held { $0.identified = false })
+        try await replay("unchanged paste", "Paste", downs: 1, stops: false, held { _ in })
+        try await replay("app before typing", writeGoal, downs: 0, held { $0.app = "other" })
+        try await replay("focus before typing", writeGoal, downs: 0, held { $0.focus = "Other" })
+        try await replay("unchanged typing", writeGoal, downs: 4, stops: false, held { _ in })
+        try await replay("app halfway", writeGoal, downs: 1) { desk, _ in desk.onEvent = { [unowned desk] (_: CGEvent) in desk.app = "other" } }
+        try await replay("focus halfway", writeGoal, downs: 1) { desk, _ in desk.onEvent = { [unowned desk] (_: CGEvent) in desk.focus = "Other" } }
+        // The click that gives the field its focus, then the typing after it.
+        try await replay("app before the focus click", writeGoal, downs: 0) { desk, rig in
+            held { $0.app = "other" }(desk, rig)
+            desk.focus = "Other"
+        }
+        func clickFocuses(_ desk: Desk) {
+            desk.focus = "Other"
+            desk.onEvent = { [unowned desk] (event: CGEvent) in if event.type == .leftMouseDown { desk.focus = "Name" } }
+        }
+        try await replay("click then typing", writeGoal, downs: 5, stops: false) { desk, _ in clickFocuses(desk) }
+        try await replay("focus after the focus click", writeGoal, downs: 1) { desk, rig in
+            clickFocuses(desk)
+            rig.onPerform = { [unowned desk] action in
+                guard action == write else { return }
+                desk.held = true
+                let start = desk.sleeps
+                desk.onSleep = { [unowned desk] in
+                    if desk.sleeps == start + 9 { desk.focus = "Other" }
+                    if desk.sleeps == start + 11 { desk.held = false }
+                }
+            }
+        }
+
+        // Nothing of a stopped or cancelled replay reaches the next ordinary action.
+        let shot = try await awayRig.capture()
+        try await awayRig.base!.perform(paste, on: shot)
+        if away.events.filter({ $0.type == .keyDown }).count != 1 { errors.append("a stopped replay blocked an ordinary key") }
+        let desk = Desk(), rig = Rig()
+        rig.map = { desk.map }
+        rig.base = desk.driver(rig)
+        let loop = rig.makeLoop(learning: true, directory: dir)
+        desk.held = true
+        desk.onSleep = { [unowned desk, unowned loop] in
+            desk.onSleep = {}
+            loop.cancel()
+        }
+        do {
+            _ = try await loop.run(goal: "Paste", status: { _ in })
+            errors.append("a cancelled replay finished")
+        } catch is CancellationError {}
+        (desk.held, desk.app) = (false, "other")
+        if !desk.events.isEmpty { errors.append("a cancelled replay sent input") }
+        try await rig.base!.perform(paste, on: shot)
+        if desk.events.filter({ $0.type == .keyDown }).count != 1 { errors.append("a cancelled replay blocked an ordinary key") }
+        // A typed Tab moves the focus itself: typing goes on, but still only in the same app.
+        for leaves in [false, true] {
+            let desk = Desk(), rig = Rig()
+            let driver = desk.driver(rig)
+            desk.onEvent = { [unowned desk] event in
+                guard event.getIntegerValueField(.keyboardEventKeycode) == 48 else { return }
+                desk.focus = "Other"
+                if leaves { desk.app = "other" }
+            }
+            var changed = false
+            do {
+                try await ReplayGuard.$current.withValue(ReplayGuard(needsFocus: true) { true }) {
+                    try await driver.perform(.type(text: "a\tb", submit: false), on: shot)
+                }
+            } catch is ReplayGuard.Changed { changed = true }
+            let downs = desk.events.filter { $0.type == .keyDown }.count
+            if changed != leaves || downs != (leaves ? 2 : 3) { errors.append("Tab, leaving \(leaves): \(downs) keys") }
+        }
+        precondition(errors.isEmpty, errors.joined(separator: "; "))
+        passed("replay sends nothing once the app, site or focus changed during the driver’s waits or typing")
     }
 
     private static func replayContext(_ passed: (String) -> Void) async throws {
@@ -723,10 +895,11 @@ private final class Bodies: @unchecked Sendable {
         let spaceReplay = Rig()
         spaceReplay.map = { [unowned spaceReplay] in trashScreen(spaceReplay) }
         let spaceLoop = spaceReplay.makeLoop(learning: true, directory: dir)
-        var spaceAsked = 0
+        var spaceAsked = 0, spaceQuestion = ""
         spaceReplay.onState = { state in
-            if case .asking(_, let options) = state, options == [ProgramRunner.refuse, ProgramRunner.allow] {
+            if case .asking(let question, let options) = state, options == [ProgramRunner.refuse, ProgramRunner.allow] {
                 spaceAsked += 1
+                spaceQuestion = question
                 spaceLoop.resume(note: ProgramRunner.refuse)
             }
         }
@@ -736,7 +909,8 @@ private final class Bodies: @unchecked Sendable {
         } catch is VisionFailure {}
         precondition(spaceAsked == 1 && spaceReplay.performed == [click(tidy)] && spaceReplay.requests.isEmpty,
                      "\(spaceReplay.performed)")
-        passed("replay asks before Space on a focused Delete button; refused presses nothing")
+        precondition(spaceQuestion == "Allow PandaDive to press space on button “Delete”? It may not be undoable.", spaceQuestion)
+        passed("replay asks before Space on a focused Delete button by name; refused presses nothing")
 
         // "The screen changed" is also true of an error dialog: GLM judges, and only done(success) counts.
         let refresh = control(8, "button", "Refresh", x: 0.9, y: 0.1), fresh = control(9, "row", "New mail", x: 0.4, y: 0.4)
